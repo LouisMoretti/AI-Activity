@@ -112,6 +112,50 @@ function hookLogLines(logDir, max = 3000) {
   return tail || "(no hook lines in agy cli log)";
 }
 
+// Every gen_metadata row of the isolated home's conversations, decoded as a
+// protobuf tree (field path -> integer, nested message, or a short preview of
+// other bytes). The chat is the stub's synthetic one, so nothing real is shown.
+const DUMP_GEN_METADATA = String.raw`
+import glob, json, os, sqlite3, sys
+def tree(blob, depth=0):
+    out, pos = {}, 0
+    def varint():
+        nonlocal pos
+        value = shift = 0
+        while True:
+            b = blob[pos]; pos += 1
+            value |= (b & 127) << shift; shift += 7
+            if b < 128: return value
+    while pos < len(blob):
+        tag = varint(); number, wire = tag >> 3, tag & 7
+        if number == 0 or wire not in (0, 1, 2, 5): raise ValueError("not a message")
+        if wire == 0: value = varint()
+        else:
+            n = varint() if wire == 2 else (8 if wire == 1 else 4)
+            if n > len(blob) - pos: raise ValueError("not a message")
+            raw = blob[pos:pos + n]; pos += n
+            value = None
+            if wire == 2 and raw and depth < 6:
+                try: value = tree(raw, depth + 1)
+                except (ValueError, IndexError): value = None
+            if value is None:
+                text = raw.decode("utf-8", "replace")
+                value = text[:60] if text.isprintable() else "<%d bytes>" % len(raw)
+        out.setdefault(str(number), []).append(value)
+    return {k: v[0] if len(v) == 1 else v for k, v in out.items()}
+for db_path in sorted(glob.glob(os.path.join(sys.argv[1], "*", "conversations", "*.db"))):
+    db = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
+    for idx, data in db.execute("SELECT idx, data FROM gen_metadata"):
+        try: shown = tree(bytes(data))
+        except (ValueError, IndexError) as e: shown = "undecodable: %s" % e
+        print(os.path.basename(db_path), idx, json.dumps(shown, sort_keys=True))
+`;
+function genMetadataDump(geminiDir) {
+  const r = spawnSync(process.platform === "win32" ? "python" : "python3", ["-I", "-c", DUMP_GEN_METADATA, geminiDir],
+    { encoding: "utf8", timeout: 20000, windowsHide: true });
+  return (String(r.stdout || "") + String(r.stderr || "") || `(no output: ${r.error || r.status})`).slice(0, 12000);
+}
+
 test("real Antigravity CLI uploads measured usage through the installed hook", async (t) => {
   const version = agyVersion();
   if (!version) {
@@ -202,9 +246,11 @@ test("real Antigravity CLI uploads measured usage through the installed hook", a
       assert.fail(`real agy produced no collector upload (agy ${version});\n${diag}`);
     }
     const message = uploads.flatMap((b) => b.messages).find((m) => m.response_id === "resp-smoke-1");
-    assert.ok(message, "the installed hook sent the measured response id");
-    assert.equal(message.usage.input_tokens, 12);
-    assert.equal(message.usage.output_tokens, 7);
+    // A new agy may move the counters: show what it wrote, field by field.
+    const layout = () => `agy ${version} gen_metadata:\n${genMetadataDump(path.join(home, ".gemini"))}`;
+    assert.ok(message, `the installed hook sent the measured response id; ${layout()}`);
+    assert.equal(message.usage.input_tokens, 12, `input tokens; upload ${JSON.stringify(message)}; ${layout()}`);
+    assert.equal(message.usage.output_tokens, 7, `output tokens; upload ${JSON.stringify(message)}; ${layout()}`);
     assert.equal(message.model, "gemini-test-smoke");
     assert.ok((await summary()).tokens >= 19, "measured tokens reached the API");
     assert.ok(!JSON.stringify(uploads).includes("Say hello."));

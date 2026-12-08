@@ -73,9 +73,9 @@ jobs:
         id: resolve
         env:
           # Pinned versions, tested by pushes, pull requests and manual runs.
-          CLAUDE_CLI_VERSION: "2.1.283"
-          CODEX_CLI_VERSION: "0.157.1"
-          OPENCODE_CLI_VERSION: "1.18.33"
+          CLAUDE_CLI_VERSION: "2.1.337"
+          CODEX_CLI_VERSION: "0.174.0"
+          OPENCODE_CLI_VERSION: "1.19.6"
           CHANNEL: ${{ (github.event_name == 'schedule' || inputs.cli_versions == 'latest') && 'latest' || 'pinned' }}
         run: |
           resolve() { # package pinned-version
