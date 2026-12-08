@@ -29,11 +29,13 @@ const bytes = (key, value) => {
 };
 const stamp = (when) => integer(1, when);
 const WHEN = Math.floor(Date.now() / 1000) - 3600;
-function generation(id, { output = 20, model = "gemini-test", when = WHEN, step = "step1", bot = "bot1" } = {}) {
+function generation(id, { output = 20, model = "gemini-test", when = WHEN, step = "step1", bot = "bot1",
+  request = null } = {}) {
   const usage = Buffer.concat([integer(1, 10), integer(2, 100), integer(5, 500), integer(9, output),
     integer(10, 30), bytes(11, id), bytes(7, bot)]);
   return Buffer.concat([bytes(1, Buffer.concat([bytes(4, usage), ...(model ? [bytes(19, model)] : []),
-    ...(when ? [bytes(9, bytes(4, stamp(when)))] : [])])), bytes(4, step)]);
+    ...(when ? [bytes(9, bytes(4, stamp(when)))] : []), ...(request ? [kv20("request_id", request)] : [])])),
+  bytes(4, step)]);
 }
 // CLI 1.2.12 (Gemini) layout verified against a local stub: usage.1 is a
 // constant (ignored), usage.3 repeats total output (ignored), the response id
@@ -765,6 +767,21 @@ test("CLI 1.5.26 rows repeating the response id in usage.11 keep the request_id 
     assert.equal(row.occurred_at, WHEN + 60);
     assert.ok(!f.accepted.has("cli1526:resp-1526-claude"),
       "unverified non-Gemini rows stay skipped, usage.11 or not");
+  } finally { await f.close(); }
+});
+
+test("legacy rows with a request_id and their own bot id keep the legacy rules", async () => {
+  const f = await scanFixture();
+  try {
+    f.add("legacyreq", [
+      generation("legacy-a", { output: 20, step: "l0", bot: "shared-bot", request: "traj-l0" }),
+      generation("legacy-b", { output: 21, step: "l1", bot: "shared-bot", request: "traj-l1" }),
+    ]);
+    assert.equal((await f.collect()).code, 0);
+    assert.equal(f.accepted.size, 2, "usage.11 stays the id: one event per response, not one per bot");
+    assert.equal(f.accepted.get("legacyreq:legacy-a").usage.input_tokens, 110, "legacy input keeps usage.1");
+    assert.equal(f.accepted.get("legacyreq:legacy-b").usage.output_tokens, 51);
+    assert.ok(!f.accepted.has("legacyreq:shared-bot"));
   } finally { await f.close(); }
 });
 

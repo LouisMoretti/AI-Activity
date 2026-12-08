@@ -255,7 +255,8 @@ jobs:
           CLI_ROOT: ${{ runner.temp }}/collector-clis/node_modules
           PYTHON: python
         shell: pwsh
-        run: ./test/run-cli-smoke.ps1 -Tool OpenCode -File test/real-cli-smoke.mjs
+        # npm's plugin preinstall (up to 120 s) runs before the chat (90 s).
+        run: ./test/run-cli-smoke.ps1 -Tool OpenCode -File test/real-cli-smoke.mjs -TimeoutSec 240
       # Same headless agy chat on every platform of the matrix: agy --version
       # fails the step when the binary is missing, so the test below can never
       # pass as a silent skip.

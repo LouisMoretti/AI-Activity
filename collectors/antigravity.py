@@ -148,11 +148,12 @@ def parse(blob):
     usage = message(chat, 4)
     legacy_id = text(usage, 11)
     req = request_id(chat)
-    # Legacy rows carry usage.11 and no chat.20 request_id. CLI 1.2.16 and
-    # 1.5.26 write usage.11 again (equal to usage.7) next to a request_id, with
+    # Legacy rows carry usage.11 (usage.7 is their bot id). CLI 1.2.16 and
+    # 1.5.26 write usage.11 again, equal to usage.7, next to a request_id, with
     # the newer meanings: usage.1 there is a per-model constant (1016, 1026,
-    # 1322...: chat.3 repeats it), never input, so the request_id decides.
-    if legacy_id is not None and req is None:
+    # 1322...: chat.3 repeats it), never input. Only that pair (request_id,
+    # and usage.7 absent or repeating usage.11) leaves the legacy rules.
+    if legacy_id is not None and (req is None or text(usage, 7) not in (None, legacy_id)):
         counts = [scalar(usage, k, 0, 0) for k in (1, 2, 5, 9, 10)]
         if any(n > 9007199254740991 for n in counts) or sum(counts) > 9007199254740991:
             raise ValueError("metadata token count overflow")

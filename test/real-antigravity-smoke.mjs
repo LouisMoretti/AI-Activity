@@ -116,7 +116,7 @@ function hookLogLines(logDir, max = 3000) {
 // protobuf tree (field path -> integer, nested message, or a short preview of
 // other bytes). The chat is the stub's synthetic one, so nothing real is shown.
 const DUMP_GEN_METADATA = String.raw`
-import glob, json, os, sqlite3, sys
+import glob, json, os, pathlib, sqlite3, sys
 def tree(blob, depth=0):
     out, pos = {}, 0
     def varint():
@@ -144,8 +144,14 @@ def tree(blob, depth=0):
         out.setdefault(str(number), []).append(value)
     return {k: v[0] if len(v) == 1 else v for k, v in out.items()}
 for db_path in sorted(glob.glob(os.path.join(sys.argv[1], "*", "conversations", "*.db"))):
-    db = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True)
-    for idx, data in db.execute("SELECT idx, data FROM gen_metadata"):
+    try:
+        db = sqlite3.connect(pathlib.Path(db_path).resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        rows = db.execute("SELECT idx, data FROM gen_metadata").fetchall()
+        db.close()
+    except sqlite3.Error as e:
+        print(os.path.basename(db_path), "unreadable: %s" % e)
+        continue
+    for idx, data in rows:
         try: shown = tree(bytes(data))
         except (ValueError, IndexError) as e: shown = "undecodable: %s" % e
         print(os.path.basename(db_path), idx, json.dumps(shown, sort_keys=True))
@@ -248,9 +254,10 @@ test("real Antigravity CLI uploads measured usage through the installed hook", a
     const message = uploads.flatMap((b) => b.messages).find((m) => m.response_id === "resp-smoke-1");
     // A new agy may move the counters: show what it wrote, field by field.
     const layout = () => `agy ${version} gen_metadata:\n${genMetadataDump(path.join(home, ".gemini"))}`;
-    assert.ok(message, `the installed hook sent the measured response id; ${layout()}`);
-    assert.equal(message.usage.input_tokens, 12, `input tokens; upload ${JSON.stringify(message)}; ${layout()}`);
-    assert.equal(message.usage.output_tokens, 7, `output tokens; upload ${JSON.stringify(message)}; ${layout()}`);
+    if (!message) assert.fail(`the installed hook sent no measured response id; ${layout()}`);
+    if (message.usage.input_tokens !== 12 || message.usage.output_tokens !== 7) {
+      assert.fail(`expected 12 input / 7 output; upload ${JSON.stringify(message)}; ${layout()}`);
+    }
     assert.equal(message.model, "gemini-test-smoke");
     assert.ok((await summary()).tokens >= 19, "measured tokens reached the API");
     assert.ok(!JSON.stringify(uploads).includes("Say hello."));
