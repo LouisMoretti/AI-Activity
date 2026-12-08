@@ -41,11 +41,13 @@ function generation(id, { output = 20, model = "gemini-test", when = WHEN, step 
 // usage.9, text is usage.10. No own timestamp: steps date the turn.
 const kv20 = (key, value) => bytes(20, Buffer.concat([bytes(1, key), bytes(2, value)]));
 function generation1212(id, { input = 12, output = 7, thinking = 0, cached = 0, model = "gemini-test",
-  step = "step1212", request = "traj-0", useRequestId = false, badStamp = false } = {}) {
+  step = "step1212", request = "traj-0", useRequestId = false, badStamp = false, repeatId = false } = {}) {
   const parts = [integer(1, 1036), integer(2, input), integer(3, output + thinking), integer(10, output)];
   if (cached) parts.push(integer(5, cached));
   if (thinking) parts.push(integer(9, thinking));
   if (!useRequestId) parts.push(bytes(7, id));
+  // CLI 1.2.16 and 1.5.26 repeat the response id in usage.11, the legacy id.
+  if (repeatId) parts.push(bytes(11, id));
   const chat = [bytes(4, Buffer.concat(parts))];
   if (model) chat.push(bytes(19, model));
   // A sentinel variant: chat.9 present but 9.4 in a non-message form must not
@@ -744,6 +746,25 @@ test("CLI 1.2.12 partial then final counts once, and request_id dates rows witho
     assert.ok(fallback, "request_id fallback imports the row");
     assert.equal(fallback.usage.input_tokens, 5);
     assert.equal(fallback.occurred_at, WHEN + 60);
+  } finally { await f.close(); }
+});
+
+test("CLI 1.5.26 rows repeating the response id in usage.11 keep the request_id layout", async () => {
+  const f = await scanFixture();
+  try {
+    f.add("cli1526", [
+      generation1212("resp-1526", { input: 12, output: 7, step: "t0", request: "traj-t0", repeatId: true }),
+      generation1212("resp-1526-claude", { input: 9, output: 6, model: "claude-opus-test", step: "t1",
+        request: "traj-t1", repeatId: true }),
+    ], [steps1212("t0", "resp-1526"), steps1212("t1", "resp-1526-claude")]);
+    assert.equal((await f.collect()).code, 0);
+    const row = f.accepted.get("cli1526:resp-1526");
+    assert.ok(row, "the response id is the event id");
+    assert.equal(row.usage.input_tokens, 12, "the 1036 constant is not input, even next to usage.11");
+    assert.equal(row.usage.output_tokens, 7);
+    assert.equal(row.occurred_at, WHEN + 60);
+    assert.ok(!f.accepted.has("cli1526:resp-1526-claude"),
+      "unverified non-Gemini rows stay skipped, usage.11 or not");
   } finally { await f.close(); }
 });
 

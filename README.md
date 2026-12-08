@@ -586,7 +586,9 @@ What it does:
   thinking output are added once. Antigravity CLI 1.2.12 writes a constant
   in `1.4.1` that is not an input counter and repeats total output in
   `1.4.3`: both are ignored, so a first turn reports 12 input / 7 output,
-  not 1048. Subagent databases
+  not 1048. CLI 1.2.16 and 1.5.26 also repeat the response id in `1.4.11`
+  (the legacy layout's id): a `chat.20` request_id still marks the newer
+  layout. Subagent databases
   count as separate conversations because parent attribution is unavailable.
 - Imports supported history, then skips every database whose stamp is
   unchanged since all of it was accepted. The stamp covers the database and

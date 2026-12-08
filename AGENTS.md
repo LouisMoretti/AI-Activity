@@ -1415,12 +1415,12 @@ each conversation database under
 
 | Database source | Payload field |
 | --- | --- |
-| `data` 1.4.11, or 1.4.7 with `chat.20` request_id present (CLI 1.2.12), or `chat.20` request_id without a usage id | `messages[].response_id` → event `antigravity:<session>:<response>` |
+| `data` 1.4.11 without a `chat.20` request_id (legacy), or 1.4.7 with one (CLI 1.2.12; 1.2.16 and 1.5.26 repeat it in 1.4.11), or `chat.20` request_id without a usage id | `messages[].response_id` → event `antigravity:<session>:<response>` |
 | database file name | `messages[].session_id` → stored as `antigravity:<name>` |
 | `data` 1.19 (`gemini-default` → null) | `messages[].model` |
 | `data` 1.9.4 timestamp, else the unique `steps` row matching step 4 / response id 1.4.7 (legacy: bot 1.4.7) | `occurred_at` |
 | machine clock at that time | `messages[].utc_offset_min` |
-| `data` 1.4.2 / 1.4.5 / 1.4.9 + 1.4.10 (legacy: 1.4.1 + 1.4.2; 1.4.1 constant and 1.4.3 total ignored) | `usage.input_tokens` / `cache_read_tokens` / `output_tokens` (text + thinking) |
+| `data` 1.4.2 / 1.4.5 / 1.4.9 + 1.4.10 (legacy: 1.4.1 + 1.4.2; otherwise 1.4.1, a per-model constant, and 1.4.3 total ignored) | `usage.input_tokens` / `cache_read_tokens` / `output_tokens` (text + thinking) |
 | `agy -p /usage` buckets `gemini-*` / `3p-*` (`5h`, `weekly`) | quota-only batch, `account_ref` `gemini` / `claude-gpt`, `rate_limits.five_hour` / `seven_day` |
 
 - The same response id in two conversation databases counts twice (the
