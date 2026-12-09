@@ -1,0 +1,5 @@
+{
+  "@anthropic-ai/claude-code": "2.1.283",
+  "@openai/codex": "0.157.1",
+  "opencode-ai": "1.18.33"
+}
