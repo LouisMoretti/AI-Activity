@@ -372,6 +372,7 @@ control = json.loads((here / "agy.json").read_text())
 args = sys.argv[1:]
 call = {"argv": args, "cwd_empty": not any(pathlib.Path.cwd().iterdir()), "stdin": sys.stdin.read(),
         "probe": os.environ.get("AI_ACTIVITY_ANTIGRAVITY_QUOTA_PROBE"),
+        "no_update": os.environ.get("AGY_CLI_DISABLE_AUTO_UPDATE"),
         "leaked": [k for k in ("AI_ACTIVITY_KEY", "AI_ACTIVITY_URL") if k in os.environ]}
 if control.get("check_url"):
     call["events"] = json.load(urllib.request.urlopen(control["check_url"]))["total"]["events"]
@@ -386,6 +387,9 @@ while (here / "hold").exists():
     time.sleep(0.05)
 if control.get("fail"):
     sys.exit(1)
+if "raw" in control:
+    sys.stdout.write(control["raw"])
+    sys.exit(0)
 print(json.dumps(control["report"]))
 `;
 
@@ -625,6 +629,93 @@ describe("Antigravity quota reports", () => {
     } finally {
       db.close(); await new Promise(resolve => proxy.close(resolve));
       fs.rmSync(other, { recursive: true, force: true });
+    }
+  });
+});
+
+// agy 1.5.22 and later: `agy usage --json`, a subcommand that sends no prompt.
+describe("Antigravity quota reports through agy usage --json", () => {
+  let srv, home, env, key, bin;
+  const callsPath = () => path.join(bin, "calls.json");
+  const calls = () => fs.existsSync(callsPath()) ? JSON.parse(fs.readFileSync(callsPath(), "utf8")) : [];
+  const quotaPath = () => path.join(home, ".cache", "ai-activity", "antigravity-quota.json");
+  const fresh = () => { fs.rmSync(quotaPath(), { force: true }); fs.rmSync(callsPath(), { force: true }); };
+  const iso = (seconds) => new Date((Math.floor(Date.now() / 1000) + seconds) * 1000).toISOString();
+  const bucket = (id, window, fraction, reset) => ({ id, name: id, window, remaining_fraction: fraction, reset_time: reset });
+  const report = (groups, status = "SUCCESS") => ({ status, command: { name: "usage", data: { groups } } });
+  const sample = () => report([
+    { name: "Gemini", buckets: [bucket("gemini-5h", "5h", 0.83, iso(3600)), bucket("gemini-weekly", "weekly", 0.4, iso(86400)),
+      bucket("gemini-daily", "daily", 0.1, iso(3600))] },
+    // Ids that do not name a pool take their group's; the window comes from `window`.
+    { name: "Claude/GPT", buckets: [bucket("3p-5h", "5h", 0.5, iso(7200)), bucket("frontier", "weekly", 0.25, iso(172800)),
+      bucket("frontier-monthly", "monthly", 0, iso(86400))] },
+  ]);
+  const collect = (control) => {
+    fs.writeFileSync(path.join(bin, "agy.json"), JSON.stringify({ version: "1.5.22", ...control }));
+    return run({ ...env, AI_ACTIVITY_KEY: key, AI_ACTIVITY_ANTIGRAVITY_QUOTAS: "1" });
+  };
+  const quotas = async () => (await req(srv.base, "GET", "/api/u/admin/quotas")).json.quotas
+    .filter(q => q.tool === "antigravity").map(q => [q.account_ref, q.limit_type, q.used_pct]);
+  before(async () => {
+    srv = await startServer(); key = (await newDevice(srv.base)).key;
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "ai-activity-antigravity-usage-json-"));
+    bin = path.join(home, "bin"); fakeAgy(bin);
+    env = { HOME: home, USERPROFILE: home, GEMINI_CLI_HOME: path.join(home, ".gemini"), AI_ACTIVITY_URL: srv.base,
+      [PATH_KEY]: bin + path.delimiter + process.env[PATH_KEY] };
+  });
+  after(() => { srv.stop(); fs.rmSync(home, { recursive: true, force: true }); });
+
+  test("malformed, failed or incomplete reports record nothing", async () => {
+    const cases = [
+      [{ raw: "not json" }, /agy usage --json printed invalid JSON/],
+      [{ raw: "" }, /agy usage --json printed invalid JSON/],
+      [{ fail: true }, /agy usage --json failed/],
+      [{ raw: JSON.stringify(sample()) + " ".repeat(256 * 1024) }, /agy usage --json failed/],
+      [{ report: { ...sample(), status: "ERROR" } }, /no supported quota bucket in agy usage --json/],
+      [{ report: report([{ name: "Gemini", buckets: [{ id: "gemini-5h", window: "5h", reset_time: iso(3600) },
+        { id: "gemini-weekly", window: "weekly", remaining_fraction: "0.5", reset_time: iso(3600) },
+        { id: "3p-5h", window: "5h", remaining_fraction: -0.1 },
+        { id: "3p-weekly", window: "5h", remaining_fraction: 0.5 }] }]) }, /no supported quota bucket/],
+      // Two buckets for one pool and window: neither is guessed.
+      [{ report: report([{ name: "Gemini", buckets: [bucket("gemini-pro", "5h", 0.5, iso(3600)), bucket("gemini-flash", "5h", 0.9, iso(3600))] },
+        { name: "Claude/GPT", buckets: [bucket("gemini-weekly", "weekly", 0.5, iso(3600))] },
+        { name: "Other", buckets: [bucket("other-5h", "5h", 0.5, iso(3600))] }]) }, /no supported quota bucket/],
+    ];
+    for (const [control, message] of cases) {
+      fresh();
+      const r = await collect(control); assert.equal(r.code, 0, r.err);
+      assert.match(r.err, message);
+      assert.deepEqual(calls().map(c => c.argv), [["--version"], ["usage", "--json"]]);
+    }
+    assert.deepEqual(await quotas(), []);
+  });
+
+  test("records both pools and both windows, dropping other windows", async () => {
+    fresh();
+    const r = await collect({ report: sample() }); assert.equal(r.code, 0, r.err);
+    assert.ok(!r.err.includes("AGY STDERR"));
+    assert.deepEqual(calls().map(c => c.argv), [["--version"], ["usage", "--json"]]);
+    for (const call of calls()) {
+      assert.equal(call.cwd_empty, true); assert.equal(call.probe, "1");
+      assert.deepEqual(call.leaked, []); assert.equal(call.stdin, "");
+    }
+    assert.equal(calls()[1].no_update, "true", "agy must not update itself during the probe");
+    assert.deepEqual((await quotas()).sort(),
+      [["claude-gpt", "five_hour", 50], ["claude-gpt", "seven_day", 75], ["gemini", "five_hour", 17], ["gemini", "seven_day", 60]]);
+  });
+
+  test("agy 1.1.11 to 1.5.21 keeps the print-mode /usage probe", async () => {
+    for (const version of ["1.1.11", "1.5.21", "agy 1.5.21 (abc)"]) {
+      fresh();
+      assert.equal((await collect({ version, report: sample() })).code, 0);
+      assert.deepEqual(calls().map(c => c.argv),
+        [["--version"], ["-p", "/usage", "--output-format", "json", "--print-timeout", "90s"]]);
+      assert.equal(calls()[1].no_update, null);
+    }
+    for (const version of ["1.5.26", "2.0.0"]) {
+      fresh();
+      assert.equal((await collect({ version, report: sample() })).code, 0);
+      assert.deepEqual(calls().map(c => c.argv), [["--version"], ["usage", "--json"]]);
     }
   });
 });

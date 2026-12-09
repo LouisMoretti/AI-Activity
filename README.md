@@ -617,8 +617,10 @@ What it does:
   Metadata blobs over 1 MiB are skipped.
 - **Quotas are off by default.** With `AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1` in
   the environment the hooks run in, it collects measured five-hour and weekly
-  quota snapshots using the signed-in Antigravity CLI's `/usage` JSON report.
-  That runs `agy` automatically, and each probe reaches Google's backend.
+  quota snapshots using the signed-in Antigravity CLI's JSON quota report:
+  `agy usage --json` with agy 1.5.22 or later (a subcommand that sends no
+  prompt and calls no model), else the print-mode `/usage`. That runs `agy`
+  automatically, and each probe reaches Google's backend.
   [Antigravity's terms](https://antigravity.google/terms) forbid using
   third-party tools to access the service and allow suspending the account;
   the probe uses Google's own CLI and sign-in, but enable it at your own
@@ -626,14 +628,19 @@ What it does:
   in with the same Google account you use in Antigravity, and make `agy`
   available on the collector's PATH (including hooks and scheduled tasks).
   Verify `agy --version` (its output must contain the version) and
-  `agy -p /usage --output-format json --print-timeout 90s` in a terminal.
+  `agy usage --json` in a terminal (before 1.5.22:
+  `agy -p /usage --output-format json --print-timeout 90s`).
   The CLI handles its own authentication; the collector never reads
   provider credential files. Desktop/IDE history still imports without the
   CLI; a missing CLI, an old or unrecognized version, a failed probe or an
   unsupported report leave quota windows **Unavailable**, with a diagnostic
   naming which. A window `agy` reports untouched (100% left, resetting a full
   window length from now, or no reset time) has not started yet: it stays
-  **Unavailable** rather than showing 0%.
+  **Unavailable** rather than showing 0%. Only `SUCCESS` reports count, and
+  only the `5h` and `weekly` windows (other windows are dropped); a bucket
+  without a remaining fraction in 0..1, two buckets for the same pool and
+  window, or one naming another pool than its group leave that window
+  **Unavailable**, never guessed. Used % is `(1 − remaining fraction) × 100`.
 - Quotas refresh on hooks/manual/scheduled runs, at most once per minute
   after a successful upload, including runs with no new token activity.
   Failed probes or uploads back off for five minutes (or the server's
@@ -653,10 +660,13 @@ What it does:
   To preview the card, open `/demo` on your server (no account needed).
   That **Demonstration data** page includes fictional Antigravity
   quotas, activity and conversations; it never writes them to the server.
-- The quota subprocess runs `/usage` in an empty temporary directory,
-  without the Activity URL/key, and cannot recursively trigger this
-  collector's hooks. Versions older than 1.1.11 or an unrecognized version
-  never receive `/usage`, since older print modes may treat it as a prompt.
+- The quota subprocess runs in an empty temporary directory, with stdin
+  closed and its output bounded, without the Activity URL/key, and cannot
+  recursively trigger this collector's hooks. `agy usage --json` runs with
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` and a 30-second limit, the print-mode
+  `/usage` with 95 seconds. Versions older than 1.1.11 or an unrecognized
+  version are never probed, since older print modes may treat `/usage` as
+  a prompt.
   Leave `AI_ACTIVITY_ANTIGRAVITY_QUOTAS` unset (or anything but `1`) to keep
   quota probing off.
 
@@ -910,7 +920,9 @@ How each one is started:
 - `opencode.py`: without arguments, collects in the foreground; the plugin
   starts it detached, one run at a time.
 - `antigravity.py`: without arguments, collects in the foreground and
-  prints diagnostics (skipped rows or databases, quota availability).
+  prints diagnostics (skipped rows or databases, quota availability). With
+  `AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1` it then asks `agy` for its quotas
+  (`agy usage --json`, or `agy -p /usage` before agy 1.5.22).
   `--post-invocation` and `--hook` answer the hook (`{}`, or
   `{"decision":"stop"}` for `Stop`) and start a detached worker, which
   waits 2 seconds for Antigravity to write its metadata.
