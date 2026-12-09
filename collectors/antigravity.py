@@ -30,19 +30,23 @@ from email.utils import parsedate_to_datetime
 
 # Bump on every change to this file, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 3
+VERSION = 4
 COLLECTOR = {"name": "antigravity", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
 MAX_BLOB = 1024 * 1024
 MIN_AGY = (1, 1, 11)  # first agy with a print-mode /usage command
+MIN_AGY_USAGE = (1, 5, 22)  # first agy with `agy usage --json` (no prompt, no model)
+MAX_USAGE_JSON = 256 * 1024
 # Mirror shared/quota-pools.ts: bucket id prefix -> account_ref (QUOTA_POOLS),
-# suffix -> limit type and window length in seconds (QUOTA_WINDOW_SEC).
+# suffix (or the bucket's window) -> limit type and window length in seconds
+# (QUOTA_WINDOW_SEC). A bucket whose id names no pool takes its group's.
 POOLS = {"gemini": "gemini", "3p": "claude-gpt"}
+GROUPS = {"Gemini": "gemini", "Claude/GPT": "3p"}
 WINDOWS = {"5h": ("five_hour", 5 * 3600), "weekly": ("seven_day", 7 * 86400)}
 # An unused window resets a full window length after the probe; allow for the
-# probe's own duration (up to 95 s) and clock skew.
+# probe's own duration (up to 95 s, 30 s for `agy usage --json`) and clock skew.
 NOT_STARTED_SLACK = 300
 
 
@@ -399,6 +403,9 @@ def quota_reports(report, measured_at):
 
     JSON schema/print command evidence:
     https://github.com/steipete/CodexBar/tree/main/Sources/CodexBarCore/Providers/Antigravity
+    `agy usage --json` prints the same document; its buckets carry `window`
+    ("5h", "weekly"; any other is dropped) and groups are named "Gemini" and
+    "Claude/GPT". Each pool is its own quota, never summed.
     No account identity, descriptions, model configuration or credentials leave
     this function. Unknown/disabled buckets and out-of-range fractions are absent.
     """
@@ -416,18 +423,31 @@ def quota_reports(report, measured_at):
         buckets = group.get("buckets", []) if isinstance(group, dict) else []
         if not isinstance(buckets, list):
             continue
+        name = group.get("name")
+        group_pool = GROUPS.get(name) if isinstance(name, str) else None
         for bucket in buckets:
             if not isinstance(bucket, dict):
                 continue
             # agy 1.2.11 prints "id"; older reports used bucketId / bucket_id.
             ident = bucket.get("id", bucket.get("bucketId", bucket.get("bucket_id")))
             pool, _, cadence = ident.partition("-") if isinstance(ident, str) else ("", "", "")
-            if pool not in POOLS or cadence not in WINDOWS:
+            # `window` (agy usage --json, also in 1.2.11's /usage) is the
+            # bucket's own window; an id suffix naming another one conflicts.
+            window = bucket.get("window", cadence if cadence in WINDOWS else None)
+            conflict = cadence in WINDOWS and cadence != window
+            if not isinstance(window, str) or window not in WINDOWS or conflict:
                 continue
-            limit, span = WINDOWS[cadence]
-            if ident in seen:
+            if pool not in POOLS:
+                pool = group_pool
+            elif group_pool not in (None, pool):
+                continue
+            if pool is None:
+                continue
+            limit, span = WINDOWS[window]
+            # Two buckets for one pool and window: which one applies is unknown.
+            if (pool, limit) in seen:
                 ambiguous.add((pool, limit))
-            seen.add(ident)
+            seen.add((pool, limit))
             if bucket.get("disabled", False) is not False:
                 continue
             remaining = bucket.get("remaining", {})
@@ -468,12 +488,14 @@ class QuotaUnavailable(Exception):
 
 
 def read_quotas():
-    """Ask the signed-in CLI for /usage, never read provider credential files.
+    """Ask the signed-in CLI for its quota usage, never read provider credential files.
 
-    Older versions could interpret an unsupported slash command as a model
-    prompt. Require the first supported print-usage version before invoking it.
-    An empty working directory avoids project instructions/hooks. The marker
-    also prevents recursion through this collector's global hooks.
+    agy 1.5.22 and later: `agy usage --json`, a subcommand that sends no
+    prompt and calls no model. 1.1.11 to 1.5.21: print-mode `/usage`. Older
+    versions could interpret an unsupported slash command as a model prompt,
+    so they are never probed. An empty working directory avoids project
+    instructions/hooks. The marker also prevents recursion through this
+    collector's global hooks.
     """
     binary = shutil.which("agy")
     if binary is None:
@@ -482,30 +504,36 @@ def read_quotas():
     env["AI_ACTIVITY_ANTIGRAVITY_QUOTA_PROBE"] = "1"
     flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     with tempfile.TemporaryDirectory(prefix="ai-activity-agy-quota-") as directory:
-        def run(args, timeout):
+        def run(args, timeout, limit=MAX_BLOB, extra_env=None):
             # Keep raw stdout off the collector's logs and bound the parsed size.
             try:
                 with tempfile.TemporaryFile() as output:
-                    result = subprocess.run([binary, *args], cwd=directory, env=env, timeout=timeout,
-                        stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL, **flags)
-                    if result.returncode == 0 and output.tell() <= MAX_BLOB:
+                    result = subprocess.run([binary, *args], cwd=directory, env={**env, **(extra_env or {})},
+                        timeout=timeout, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL, **flags)
+                    if result.returncode == 0 and output.tell() <= limit:
                         output.seek(0)
                         return output.read().decode("utf-8")
             except (OSError, subprocess.SubprocessError, UnicodeError):
                 pass
             raise QuotaUnavailable("agy %s failed" % " ".join(args[:2]))
         found = re.search(r"(\d+)\.(\d+)\.(\d+)", run(["--version"], 3))
-        if found is None or tuple(map(int, found.groups())) < MIN_AGY:
+        version = tuple(map(int, found.groups())) if found else None
+        if version is None or version < MIN_AGY:
             raise QuotaUnavailable("agy version %s; %s or later required" % (
                 found.group(0) if found else "unrecognized", ".".join(map(str, MIN_AGY))))
+        if version >= MIN_AGY_USAGE:
+            command = "usage --json"
+            output = run(["usage", "--json"], 30, MAX_USAGE_JSON, {"AGY_CLI_DISABLE_AUTO_UPDATE": "true"})
+        else:
+            command = "/usage"
+            output = run(["-p", "/usage", "--output-format", "json", "--print-timeout", "90s"], 95)
         try:
-            report = json.loads(run(["-p", "/usage", "--output-format", "json",
-                                     "--print-timeout", "90s"], 95))
+            report = json.loads(output)
         except ValueError:
-            raise QuotaUnavailable("agy /usage printed invalid JSON") from None
+            raise QuotaUnavailable("agy %s printed invalid JSON" % command) from None
     reports = quota_reports(report, int(time.time()))
     if not reports:
-        raise QuotaUnavailable("no supported quota bucket in agy /usage")
+        raise QuotaUnavailable("no supported quota bucket in agy %s" % command)
     return reports
 
 

@@ -1421,7 +1421,7 @@ each conversation database under
 | `data` 1.9.4 timestamp, else the unique `steps` row matching step 4 / response id 1.4.7 (legacy: bot 1.4.7) | `occurred_at` |
 | machine clock at that time | `messages[].utc_offset_min` |
 | `data` 1.4.2 / 1.4.5 / 1.4.9 + 1.4.10 (legacy: 1.4.1 + 1.4.2; 1.4.1 constant and 1.4.3 total ignored) | `usage.input_tokens` / `cache_read_tokens` / `output_tokens` (text + thinking) |
-| `agy -p /usage` buckets `gemini-*` / `3p-*` (`5h`, `weekly`) | quota-only batch, `account_ref` `gemini` / `claude-gpt`, `rate_limits.five_hour` / `seven_day` |
+| `agy usage --json` (agy ≥ 1.5.22; `agy -p /usage` from 1.1.11) buckets `gemini-*` / `3p-*` (else their group, `Gemini` / `Claude/GPT`), `window` `5h` / `weekly` | quota-only batch, `account_ref` `gemini` / `claude-gpt`, `rate_limits.five_hour` / `seven_day` (`used_percentage` = (1 − `remaining_fraction`) × 100, `resets_at` from `reset_time`) |
 
 - The same response id in two conversation databases counts twice (the
   event id includes the session). Subagent conversations count on their
@@ -1442,10 +1442,14 @@ each conversation database under
   restrict third-party tools. Off, nothing but local metadata is read.
 - Quota pools and windows mirror `QUOTA_POOLS` / `QUOTA_WINDOW_SEC`
   (`shared/quota-pools.ts`, `POOLS` / `WINDOWS` in the collector): the two
-  pools are never summed. Only `agy` 1.1.11 or later receives `/usage`
-  (older ones may take it as a prompt), in an empty directory, without the
-  Activity URL/key. Unknown, disabled, duplicate or out-of-range buckets
-  are dropped.
+  pools are never summed. `agy` 1.5.22 or later runs `agy usage --json`
+  (a subcommand: no prompt, no model; 30 s, 256 KB of output,
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true`); 1.1.11 to 1.5.21 the print-mode
+  `/usage`; older ones are never probed (they may take it as a prompt).
+  Either runs in an empty directory with stdin closed, without the
+  Activity URL/key. A report other than `SUCCESS`, invalid JSON, and
+  unknown, disabled, duplicate (same pool and window), other-window or
+  out-of-range buckets are dropped.
 - Quota uploads back off on their own (five minutes after a failure, or
   `Retry-After`), so they never delay usage uploads.
 
