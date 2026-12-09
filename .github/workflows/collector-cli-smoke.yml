@@ -73,9 +73,9 @@ jobs:
         id: resolve
         env:
           # Pinned versions, tested by pushes, pull requests and manual runs.
-          CLAUDE_CLI_VERSION: "2.1.283"
-          CODEX_CLI_VERSION: "0.157.1"
-          OPENCODE_CLI_VERSION: "1.18.33"
+          CLAUDE_CLI_VERSION: "2.1.337"
+          CODEX_CLI_VERSION: "0.174.0"
+          OPENCODE_CLI_VERSION: "1.19.6"
           CHANNEL: ${{ (github.event_name == 'schedule' || inputs.cli_versions == 'latest') && 'latest' || 'pinned' }}
         run: |
           resolve() { # package pinned-version
@@ -255,7 +255,8 @@ jobs:
           CLI_ROOT: ${{ runner.temp }}/collector-clis/node_modules
           PYTHON: python
         shell: pwsh
-        run: ./test/run-cli-smoke.ps1 -Tool OpenCode -File test/real-cli-smoke.mjs
+        # npm's plugin preinstall (up to 120 s) runs before the chat (90 s).
+        run: ./test/run-cli-smoke.ps1 -Tool OpenCode -File test/real-cli-smoke.mjs -TimeoutSec 240
       # Same headless agy chat on every platform of the matrix: agy --version
       # fails the step when the binary is missing, so the test below can never
       # pass as a silent skip.

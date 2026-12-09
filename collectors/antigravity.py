@@ -3,7 +3,8 @@
 
 The SQLite/protobuf layout is undocumented. Field evidence:
 https://github.com/junhoyeo/tokscale/blob/62ca1eb1677556972ba963fdfa3a41ab23c1eb4b/crates/tokscale-core/src/sessions/antigravity_cli.rs
-plus CLI 1.2.12 (Gemini): response id in 1.4.7 or request_id in chat.20,
+plus CLI 1.2.12 (Gemini): response id in 1.4.7 or request_id in chat.20
+(1.2.16 and 1.5.26 also repeat the response id in 1.4.11),
 uncached input in 1.4.2, cached in 1.4.5, thinking in 1.4.9, text in 1.4.10;
 1.4.1 is a constant, 1.4.3 repeats total output, both ignored.
 Only standard protobuf timestamps are accepted; opaque timestamp layouts
@@ -30,7 +31,7 @@ from email.utils import parsedate_to_datetime
 
 # Bump on every change to this file, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 4
+VERSION = 5
 COLLECTOR = {"name": "antigravity", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
@@ -150,7 +151,13 @@ def parse(blob):
     chat = message(root, 1)
     usage = message(chat, 4)
     legacy_id = text(usage, 11)
-    if legacy_id is not None:
+    req = request_id(chat)
+    # Legacy rows carry usage.11 (usage.7 is their bot id). CLI 1.2.16 and
+    # 1.5.26 write usage.11 again, equal to usage.7, next to a request_id, with
+    # the newer meanings: usage.1 there is a per-model constant (1016, 1026,
+    # 1322...: chat.3 repeats it), never input. Only that pair (request_id,
+    # and usage.7 absent or repeating usage.11) leaves the legacy rules.
+    if legacy_id is not None and (req is None or text(usage, 7) not in (None, legacy_id)):
         counts = [scalar(usage, k, 0, 0) for k in (1, 2, 5, 9, 10)]
         if any(n > 9007199254740991 for n in counts) or sum(counts) > 9007199254740991:
             raise ValueError("metadata token count overflow")
@@ -181,8 +188,7 @@ def parse(blob):
     counts = [scalar(usage, k, 0, 0) for k in (2, 5, 9, 10)]
     if any(n > 9007199254740991 for n in counts) or sum(counts) > 9007199254740991:
         raise ValueError("metadata token count overflow")
-    req = request_id(chat)
-    uid = text(usage, 7)
+    uid = text(usage, 7) or legacy_id
     # A corrupt usage.7 must not block the valid request_id fallback.
     uid = uid if uid and ID.fullmatch(uid) else None
     response_id = (uid or req) if req is not None else None

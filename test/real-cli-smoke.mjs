@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -43,6 +43,25 @@ function run(bin, args, env, { cwd, input = "", timeout = 30000 } = {}) {
     child.on("error", (error) => { if (!done) { done = true; clearTimeout(timer); reject(error); } });
     child.on("close", finish);
   });
+}
+
+// With a plugin in ~/.config/opencode/plugins, OpenCode installs
+// @opencode-ai/plugin there before it loads any plugin, through its own
+// embedded npm. Since December 2026 that download stalls for about two
+// minutes (CI runners and locally), longer than the chat's timeout, so the
+// model is never called. Install the same exact version with the runner's npm
+// first (seconds, cached): OpenCode finds it and goes straight on to load the
+// real plugin, which is what this test checks.
+async function preinstallOpenCodePluginApi(cli, env, configDir) {
+  let version = process.env.OPENCODE_CLI_VERSION;
+  if (!version) version = ((await run(cli, ["--version"], env)).output.match(/\d+\.\d+\.\d+\S*/) || [])[0];
+  assert.match(version || "", /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/, "OpenCode CLI version for @opencode-ai/plugin");
+  fs.writeFileSync(path.join(configDir, "package.json"),
+    JSON.stringify({ dependencies: { "@opencode-ai/plugin": version } }, null, 2) + "\n");
+  // The caller's environment (not the isolated home) keeps npm's cache warm.
+  const npm = spawnSync("npm", ["install", "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error"],
+    { cwd: configDir, encoding: "utf8", timeout: 120000, shell: process.platform === "win32", windowsHide: true });
+  assert.equal(npm.status, 0, `npm install @opencode-ai/plugin@${version}: ${npm.error || ""}${npm.stdout}${npm.stderr}`);
 }
 
 function interactiveClaudeUnix(cli, env, cwd, uploaded) {
@@ -243,7 +262,7 @@ async function smoke(tool, cli) {
     fs.mkdirSync(path.join(home, "AppData", "Local"), { recursive: true });
   }
   if (tool === "claude-code") fs.writeFileSync(path.join(home, ".claude.json"), JSON.stringify({
-    hasCompletedOnboarding: true, lastOnboardingVersion: process.env.CLAUDE_CLI_VERSION || "2.1.283", theme: "dark",
+    hasCompletedOnboarding: true, lastOnboardingVersion: process.env.CLAUDE_CLI_VERSION || "2.1.337", theme: "dark",
     projects: { [work]: { hasTrustDialogAccepted: true } },
   }));
   const app = await startServer();
@@ -277,6 +296,7 @@ env_key = "MOCK_API_KEY"
 `);
     }
     if (tool === "opencode") {
+      await preinstallOpenCodePluginApi(cli, env, path.join(home, ".config", "opencode"));
       fs.writeFileSync(path.join(home, ".config", "opencode", "opencode.json"), JSON.stringify({
         provider: { openai: { options: { baseURL: `${model.base}/v1`, apiKey: "local-test-key" },
           models: { "gpt-test": { name: "Local test", limit: { context: 200000, output: 4096 } } } } },

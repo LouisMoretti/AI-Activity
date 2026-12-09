@@ -1415,12 +1415,12 @@ each conversation database under
 
 | Database source | Payload field |
 | --- | --- |
-| `data` 1.4.11, or 1.4.7 with `chat.20` request_id present (CLI 1.2.12), or `chat.20` request_id without a usage id | `messages[].response_id` → event `antigravity:<session>:<response>` |
+| `data` 1.4.11 without a `chat.20` request_id (legacy), or 1.4.7 (else 1.4.11) with one (CLI 1.2.12; 1.2.16 and 1.5.26 repeat it in 1.4.11; a 1.4.7 that differs from 1.4.11 is a bot id: legacy), or `chat.20` request_id without a usage id | `messages[].response_id` → event `antigravity:<session>:<response>` |
 | database file name | `messages[].session_id` → stored as `antigravity:<name>` |
 | `data` 1.19 (`gemini-default` → null) | `messages[].model` |
 | `data` 1.9.4 timestamp, else the unique `steps` row matching step 4 / response id 1.4.7 (legacy: bot 1.4.7) | `occurred_at` |
 | machine clock at that time | `messages[].utc_offset_min` |
-| `data` 1.4.2 / 1.4.5 / 1.4.9 + 1.4.10 (legacy: 1.4.1 + 1.4.2; 1.4.1 constant and 1.4.3 total ignored) | `usage.input_tokens` / `cache_read_tokens` / `output_tokens` (text + thinking) |
+| `data` 1.4.2 / 1.4.5 / 1.4.9 + 1.4.10 (legacy: 1.4.1 + 1.4.2; otherwise 1.4.1, a per-model constant, and 1.4.3 total ignored) | `usage.input_tokens` / `cache_read_tokens` / `output_tokens` (text + thinking) |
 | `agy usage --json` (agy ≥ 1.5.22; `agy -p /usage` from 1.1.11) buckets `gemini-*` / `3p-*` (else their group, `Gemini` / `Claude/GPT`), `window` `5h` / `weekly` | quota-only batch, `account_ref` `gemini` / `claude-gpt`, `rate_limits.five_hour` / `seven_day` (`used_percentage` = (1 − `remaining_fraction`) × 100, `resets_at` from `reset_time`) |
 
 - The same response id in two conversation databases counts twice (the
@@ -1430,8 +1430,10 @@ each conversation database under
   valid protobuf is skipped with a warning, never dated by file mtime or
   import time. A database in an unsupported format, or unreadable other
   than busy, is skipped until it changes; a busy one fails the run.
-  CLI 1.2.12 rows whose model is not Gemini (Claude/GPT) stay skipped too:
-  their field meanings are unverified, and input is never guessed.
+  Rows of the request_id layout (CLI 1.2.12 and later, 1.5.26 included)
+  whose model is not Gemini (Claude/GPT) stay skipped too: their field
+  meanings are unverified, and input is never guessed. Antigravity's
+  Claude/GPT usage is therefore not measured with current `agy`.
   Rows without a per-response id share their turn's request_id and count
   once (the largest response), never once per model call.
 - Only new responses, or ones with more output tokens than accepted, are
