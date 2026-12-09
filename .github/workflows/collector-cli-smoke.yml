@@ -3,12 +3,14 @@ name: Collector CLI smoke
 on:
   # Weekly against the latest release of every CLI (issue #248): a new CLI
   # version that breaks a collector shows up here, not as missing usage.
+  # Green on every platform, it opens a pull request moving the pins
+  # (test/cli-versions.json) to those versions (job update-pins, issue #314).
   schedule:
     - cron: "23 6 * * 1" # Mondays, 06:23 UTC
   workflow_dispatch:
     inputs:
       cli_versions:
-        description: "CLI versions: pinned (in this file) or the latest releases"
+        description: "CLI versions: pinned (test/cli-versions.json) or the latest releases"
         type: choice
         options: [pinned, latest]
         default: pinned
@@ -27,6 +29,7 @@ on:
       - "test/cli-env.mjs"
       - "test/real-antigravity-smoke.mjs"
       - "test/run-cli-smoke.ps1"
+      - "test/cli-versions.json"
       - ".github/workflows/collector-cli-smoke.yml"
   push:
     branches: [main]
@@ -44,6 +47,7 @@ on:
       - "test/cli-env.mjs"
       - "test/real-antigravity-smoke.mjs"
       - "test/run-cli-smoke.ps1"
+      - "test/cli-versions.json"
       - ".github/workflows/collector-cli-smoke.yml"
 
 # This path-filtered workflow is intentionally not a required branch check:
@@ -67,15 +71,19 @@ jobs:
       codex: ${{ steps.resolve.outputs.codex }}
       opencode: ${{ steps.resolve.outputs.opencode }}
     steps:
-      # The runner's preinstalled npm is enough here: `npm view` only reads
-      # the registry, whatever npm version the image ships.
+      # The pinned versions, tested by pushes, pull requests and manual runs,
+      # live in test/cli-versions.json, not here: the update-pins job rewrites
+      # them, and GITHUB_TOKEN may never push a change under .github/workflows.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: test/cli-versions.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      # The runner's preinstalled npm and jq are enough here: `npm view` only
+      # reads the registry, whatever npm version the image ships.
       - name: Resolve the CLI versions to test
         id: resolve
         env:
-          # Pinned versions, tested by pushes, pull requests and manual runs.
-          CLAUDE_CLI_VERSION: "2.1.283"
-          CODEX_CLI_VERSION: "0.157.1"
-          OPENCODE_CLI_VERSION: "1.18.33"
           CHANNEL: ${{ (github.event_name == 'schedule' || inputs.cli_versions == 'latest') && 'latest' || 'pinned' }}
         run: |
           resolve() { # package pinned-version
@@ -87,9 +95,14 @@ jobs:
             fi
             echo "$v"
           }
-          claude=$(resolve @anthropic-ai/claude-code "$CLAUDE_CLI_VERSION")
-          codex=$(resolve @openai/codex "$CODEX_CLI_VERSION")
-          opencode=$(resolve opencode-ai "$OPENCODE_CLI_VERSION")
+          # Assignments, not arguments: a missing pin then stops the step.
+          pinned() { jq -er --arg p "$1" '.[$p] | strings' test/cli-versions.json; }
+          pin_claude=$(pinned @anthropic-ai/claude-code)
+          pin_codex=$(pinned @openai/codex)
+          pin_opencode=$(pinned opencode-ai)
+          claude=$(resolve @anthropic-ai/claude-code "$pin_claude")
+          codex=$(resolve @openai/codex "$pin_codex")
+          opencode=$(resolve opencode-ai "$pin_opencode")
           {
             echo "channel=$CHANNEL"
             echo "claude=$claude"
@@ -360,3 +373,84 @@ jobs:
             url=$(gh issue create --title "$title" --label bug --label collectors --body "$body")
             echo "Opened $url" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  update-pins:
+    # Dependabot for test/cli-versions.json, which it cannot see (not a
+    # package manifest): once the latest CLIs passed on every platform, one
+    # pull request moves the pins to exactly the versions this run tested.
+    # Only on main, never from a pull request.
+    name: update pinned CLIs
+    needs: [versions, smoke]
+    if: ${{ needs.versions.outputs.channel == 'latest' && needs.smoke.result == 'success' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # push the pin branch
+      pull-requests: write # open or update its pull request
+      issues: write # its labels and assignee
+      actions: write # dispatch CI and the smoke on that branch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Open or update the pin pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          CLAUDE: ${{ needs.versions.outputs.claude }}
+          CODEX: ${{ needs.versions.outputs.codex }}
+          OPENCODE: ${{ needs.versions.outputs.opencode }}
+        run: |
+          branch=cli-smoke/update-pins
+          file=test/cli-versions.json
+          for v in "$CLAUDE" "$CODEX" "$OPENCODE"; do
+            [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error title=CLI pins::bad version '$v'"; exit 1; }
+          done
+          rows=""
+          pin() { # tool package version
+            local old
+            old=$(jq -er --arg p "$2" '.[$p] | strings' "$file")
+            [ "$old" = "$3" ] && return
+            jq --indent 2 --arg p "$2" --arg v "$3" '.[$p] = $v' "$file" > "$file.new"
+            mv "$file.new" "$file"
+            rows="$rows| $1 | $old | **$3** |"$'\n'
+          }
+          pin "Claude Code" @anthropic-ai/claude-code "$CLAUDE"
+          pin "Codex" @openai/codex "$CODEX"
+          pin "OpenCode" opencode-ai "$OPENCODE"
+          if [ -z "$rows" ]; then
+            echo "The pins already are the latest CLIs." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898599+github-actions[bot]@users.noreply.github.com"
+          git switch -q -c "$branch"
+          git commit -q -am "ci: pin the collector smoke to Claude Code $CLAUDE, Codex $CODEX, OpenCode $OPENCODE"
+          # Same tree as the branch already pushed (same main, same versions):
+          # its pull request and checks are current.
+          if git fetch -q origin "$branch" 2>/dev/null && [ "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$(git rev-parse 'HEAD^{tree}')" ]; then
+            echo "Branch $branch already holds these pins." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git push -q --force origin "$branch"
+          title="ci: pin the collector smoke to the latest CLIs"
+          body="Moves the collector CLI smoke's pinned versions to those the run $RUN_URL just tested against the latest releases, green on every platform (Linux x64, Linux arm64, macOS, Windows):
+
+          | Tool | From | To |
+          | --- | --- | --- |
+          ${rows}
+          Opened by the smoke's \`update pinned CLIs\` job. Like Dependabot's, this pull request closes no issue (AGENTS.md). \`GITHUB_TOKEN\` starts no \`pull_request\` workflow, so CI and the smoke on these pins were dispatched on this branch: their checks show below. Read the CLIs' changelogs before merging."
+          number=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --title "$title" --body "$body"
+            echo "Updated #$number" >> "$GITHUB_STEP_SUMMARY"
+          else
+            url=$(gh pr create --base main --head "$branch" --title "$title" --body "$body" \
+              --label enhancement --label infra --assignee "$OWNER")
+            echo "Opened $url" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          gh workflow run ci.yml --ref "$branch"
+          gh workflow run collector-cli-smoke.yml --ref "$branch" -f cli_versions=pinned

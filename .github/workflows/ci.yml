@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The collector smoke's pin update (collector-cli-smoke.yml) opens its pull
+  # request with GITHUB_TOKEN, which starts no pull_request run: it dispatches
+  # this workflow on its branch, so the required checks show on that PR.
+  workflow_dispatch:
 
 permissions:
   contents: read

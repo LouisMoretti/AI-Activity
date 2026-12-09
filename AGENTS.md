@@ -253,7 +253,17 @@ writes a summary table of tool, installed version and result, with an error
 annotation per failure. A failed scheduled run opens, or comments on, the
 issue "Collector CLI smoke fails against the latest CLIs" (`bug`,
 `collectors`) listing each failing platform and tool; only that `report` job
-gets `issues: write` and `actions: read`. No secret is used.
+gets `issues: write` and `actions: read`. When such a run with the latest
+CLIs (weekly, or by hand with `latest`) passes on every platform on main and
+a version differs from the pins (`test/cli-versions.json`: outside
+`.github/workflows`, which `GITHUB_TOKEN` may never change), its `update
+pinned CLIs` job moves the pins to the versions it tested and opens (or updates) one pull request from
+`cli-smoke/update-pins`, like Dependabot (`enhancement`, `infra`, assigned
+to the owner). `GITHUB_TOKEN` starts no `pull_request` workflow, so the job
+dispatches CI (`ci.yml` has `workflow_dispatch` for this) and the smoke on
+the new pins on that branch: the required checks show on the PR. Only that
+job gets `contents`, `pull-requests`, `issues` and `actions: write`. No
+secret is used.
 Every action is pinned by commit SHA, its version in a comment
 (`uses: actions/checkout@<sha> # v7.0.1`): a moved tag cannot change the
 action code that runs next to the deploy keys or `preview-fork.yml`'s
@@ -714,8 +724,9 @@ after changing them. The firewall helper accepts no arguments.
   `Closes #<issue>` in the description (`.github/pull_request_template.md`).
   Give the PR the issue's labels and assign it to its author:
   `gh pr create --assignee @me --label enhancement --label ui`.
-- Dependabot (`.github/dependabot.yml`, weekly) is the one exception: its
-  pull requests close no issue. They get `enhancement` and `infra` and are
+- Dependabot (`.github/dependabot.yml`, weekly) and the collector smoke's
+  pin update (§2, CI) are the exceptions: their pull requests close no
+  issue. They get `enhancement` and `infra` and are
   assigned to the owner: npm minor and patch updates in one, each major
   apart, the actions together (pinned SHAs and their comments), and the
   Docker base image's digest. Majors of `typescript` (svelte-check) and of
