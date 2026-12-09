@@ -29,11 +29,13 @@ const bytes = (key, value) => {
 };
 const stamp = (when) => integer(1, when);
 const WHEN = Math.floor(Date.now() / 1000) - 3600;
-function generation(id, { output = 20, model = "gemini-test", when = WHEN, step = "step1", bot = "bot1" } = {}) {
+function generation(id, { output = 20, model = "gemini-test", when = WHEN, step = "step1", bot = "bot1",
+  request = null } = {}) {
   const usage = Buffer.concat([integer(1, 10), integer(2, 100), integer(5, 500), integer(9, output),
     integer(10, 30), bytes(11, id), bytes(7, bot)]);
   return Buffer.concat([bytes(1, Buffer.concat([bytes(4, usage), ...(model ? [bytes(19, model)] : []),
-    ...(when ? [bytes(9, bytes(4, stamp(when)))] : [])])), bytes(4, step)]);
+    ...(when ? [bytes(9, bytes(4, stamp(when)))] : []), ...(request ? [kv20("request_id", request)] : [])])),
+  bytes(4, step)]);
 }
 // CLI 1.2.12 (Gemini) layout verified against a local stub: usage.1 is a
 // constant (ignored), usage.3 repeats total output (ignored), the response id
@@ -41,11 +43,13 @@ function generation(id, { output = 20, model = "gemini-test", when = WHEN, step 
 // usage.9, text is usage.10. No own timestamp: steps date the turn.
 const kv20 = (key, value) => bytes(20, Buffer.concat([bytes(1, key), bytes(2, value)]));
 function generation1212(id, { input = 12, output = 7, thinking = 0, cached = 0, model = "gemini-test",
-  step = "step1212", request = "traj-0", useRequestId = false, badStamp = false } = {}) {
+  step = "step1212", request = "traj-0", useRequestId = false, badStamp = false, repeatId = false } = {}) {
   const parts = [integer(1, 1036), integer(2, input), integer(3, output + thinking), integer(10, output)];
   if (cached) parts.push(integer(5, cached));
   if (thinking) parts.push(integer(9, thinking));
   if (!useRequestId) parts.push(bytes(7, id));
+  // CLI 1.2.16 and 1.5.26 repeat the response id in usage.11, the legacy id.
+  if (repeatId) parts.push(bytes(11, id));
   const chat = [bytes(4, Buffer.concat(parts))];
   if (model) chat.push(bytes(19, model));
   // A sentinel variant: chat.9 present but 9.4 in a non-message form must not
@@ -744,6 +748,40 @@ test("CLI 1.2.12 partial then final counts once, and request_id dates rows witho
     assert.ok(fallback, "request_id fallback imports the row");
     assert.equal(fallback.usage.input_tokens, 5);
     assert.equal(fallback.occurred_at, WHEN + 60);
+  } finally { await f.close(); }
+});
+
+test("CLI 1.5.26 rows repeating the response id in usage.11 keep the request_id layout", async () => {
+  const f = await scanFixture();
+  try {
+    f.add("cli1526", [
+      generation1212("resp-1526", { input: 12, output: 7, step: "t0", request: "traj-t0", repeatId: true }),
+      generation1212("resp-1526-claude", { input: 9, output: 6, model: "claude-opus-test", step: "t1",
+        request: "traj-t1", repeatId: true }),
+    ], [steps1212("t0", "resp-1526"), steps1212("t1", "resp-1526-claude")]);
+    assert.equal((await f.collect()).code, 0);
+    const row = f.accepted.get("cli1526:resp-1526");
+    assert.ok(row, "the response id is the event id");
+    assert.equal(row.usage.input_tokens, 12, "the 1036 constant is not input, even next to usage.11");
+    assert.equal(row.usage.output_tokens, 7);
+    assert.equal(row.occurred_at, WHEN + 60);
+    assert.ok(!f.accepted.has("cli1526:resp-1526-claude"),
+      "unverified non-Gemini rows stay skipped, usage.11 or not");
+  } finally { await f.close(); }
+});
+
+test("legacy rows with a request_id and their own bot id keep the legacy rules", async () => {
+  const f = await scanFixture();
+  try {
+    f.add("legacyreq", [
+      generation("legacy-a", { output: 20, step: "l0", bot: "shared-bot", request: "traj-l0" }),
+      generation("legacy-b", { output: 21, step: "l1", bot: "shared-bot", request: "traj-l1" }),
+    ]);
+    assert.equal((await f.collect()).code, 0);
+    assert.equal(f.accepted.size, 2, "usage.11 stays the id: one event per response, not one per bot");
+    assert.equal(f.accepted.get("legacyreq:legacy-a").usage.input_tokens, 110, "legacy input keeps usage.1");
+    assert.equal(f.accepted.get("legacyreq:legacy-b").usage.output_tokens, 51);
+    assert.ok(!f.accepted.has("legacyreq:shared-bot"));
   } finally { await f.close(); }
 });
 

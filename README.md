@@ -586,7 +586,10 @@ What it does:
   thinking output are added once. Antigravity CLI 1.2.12 writes a constant
   in `1.4.1` that is not an input counter and repeats total output in
   `1.4.3`: both are ignored, so a first turn reports 12 input / 7 output,
-  not 1048. Subagent databases
+  not 1048. CLI 1.2.16 and 1.5.26 also repeat the response id in `1.4.11`
+  (the legacy layout's id): a `chat.20` request_id still marks the newer
+  layout, whose id is `1.4.7`, else `1.4.11` (a `1.4.7` that differs from
+  `1.4.11` is the legacy bot id, so such rows keep the legacy rules). Subagent databases
   count as separate conversations because parent attribution is unavailable.
 - Imports supported history, then skips every database whose stamp is
   unchanged since all of it was accepted. The stamp covers the database and
@@ -674,7 +677,8 @@ step UUID (`4`) and response id with a standard step timestamp (`steps.1`).
 Unknown timestamp layouts, missing response ids, corrupt records, and
 ambiguous step matches are skipped with a diagnostic, and read again only
 when their database changes. Rows whose model is not Gemini are skipped
-too under the 1.2.12 rules (their field meanings are unverified), and rows
+too under the 1.2.12 rules (their field meanings are unverified), so
+Antigravity's Claude/GPT usage is not measured with current `agy`, and rows
 without a per-response id share their turn's request id and count once
 (the largest response). They are never assigned the database
 modification time or import time, so totals may be incomplete on
