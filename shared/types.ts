@@ -297,6 +297,18 @@ export interface UnpricedModel {
   last_seen: number;
 }
 
+/** The LiteLLM fallback catalog's status (server/lib/litellm.ts). */
+export interface LiteLLMStatus {
+  /** Where the list is downloaded from; null: the fallback catalog is off. */
+  url: string | null;
+  /** When the copy in use was downloaded; null: none yet. */
+  fetched_at: number | null;
+  /** Priced text models in it. */
+  models: number;
+  /** Why the last download failed (the copy in use stays), or null. */
+  error: string | null;
+}
+
 /** The admin panel's pricing section. */
 export interface AdminPricing {
   /** PRICING_VERSION of the priority file. */
@@ -304,7 +316,7 @@ export interface AdminPricing {
   /** Rates and aliases in the priority file (shared/pricing.json). */
   priority: { prices: number; aliases: number };
   /** The LiteLLM fallback catalog (server/lib/litellm.ts). */
-  litellm: { url: string | null; fetched_at: number | null; models: number; error: string | null };
+  litellm: LiteLLMStatus;
   unpriced: UnpricedModel[];
 }
 

@@ -1133,7 +1133,8 @@ Components never branch on live vs demo: both sources map into the same
   copy is missing or a day old, rechecked hourly, kept trimmed in
   `litellm-prices.json` next to the database (atomic write); a failed or
   malformed download keeps the copy in use and shows the error in the
-  admin panel. Text models with input and output rates only, per-token
+  admin panel, whose "Refresh now" (`POST /api/admin/pricing/refresh`,
+  admin only) downloads at once, one download at a time. Text models with input and output rates only, per-token
   costs above $1,000 per million dropped; its `_priority` / `_flex` /
   `_above_<N>k_tokens` / `_above_1hr` fields map to Fast, Flex, long
   context (every `<N>` of a model, e.g. Gemini's 128K and 200K) and 1-hour
@@ -1653,7 +1654,10 @@ Viewer (cookie session after a GitHub sign-in; every viewer API answers
   `GET /api/admin/pricing` → `{pricing_version, priority: {prices,
   aliases}, litellm: {url, fetched_at, models, error}, unpriced: [{tool,
   model, reason, tokens, events, accounts, last_seen}]}` (all accounts, all
-  time, most tokens first): what to add to `shared/pricing.json`.
+  time, most tokens first): what to add to `shared/pricing.json`. The
+  unpriced scan is cached until usage or the LiteLLM catalog changes;
+  `POST /api/admin/pricing/refresh` downloads the list now and returns its
+  `{url, fetched_at, models, error}` status.
   `GET /api/admin/settings` → `{signup_open}`, `POST /api/admin/settings
   {signup_open}` opens or closes account creation (stored in `settings`;
   open by default). Closing it never affects existing accounts.

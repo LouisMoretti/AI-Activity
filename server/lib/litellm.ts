@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { MAX_RATE, priceModelId, type Catalog, type PriceEntry, type Rates, type TierRates } from "../../shared/pricing.ts";
+import type { LiteLLMStatus } from "../../shared/types.ts";
 
 export const DEFAULT_LITELLM_URL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
 const REFRESH_SEC = 86400;
@@ -112,17 +113,6 @@ export function catalogOf(list: Record<string, unknown>): Catalog & { size: numb
       return null;
     },
   };
-}
-
-export interface LiteLLMStatus {
-  /** Where the list is downloaded from; null: the fallback catalog is off. */
-  url: string | null;
-  /** When the copy in use was downloaded; null: none yet. */
-  fetched_at: number | null;
-  /** Priced text models in it. */
-  models: number;
-  /** Why the last download failed (the copy in use stays), or null. */
-  error: string | null;
 }
 
 /** The fallback catalog of this server, refreshed in the background. */

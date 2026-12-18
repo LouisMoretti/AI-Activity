@@ -1122,6 +1122,16 @@ export function leaderboard(
 }
 
 /**
+ * A token that changes whenever the database changes: this server's own
+ * writes (`total_changes()`) and writes from another connection (PRAGMA
+ * `data_version`, e.g. a restore or a tool opening the file).
+ */
+export function dbVersion(db: DB): () => string {
+  const changes = db.prepare("SELECT total_changes() AS n");
+  return () => `${(changes.get() as { n: number }).n}:${db.pragma("data_version", { simple: true })}`;
+}
+
+/**
  * Models whose usage has no price (all accounts, all time), most tokens
  * first, with why (shared/pricing.ts explainPrice): what to add to the
  * priority file next.

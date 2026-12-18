@@ -1,7 +1,7 @@
 // Typed client for the dashboard JSON API (same origin, cookie session).
 import type {
   ActivityResponse, AdminOverview, AdminPricing, AdminSettings, AdminUser, AuthStatus, DeletedAccount, DeletedActivity, LeaderboardRank, LeaderboardResponse, Profile, Device, QuotasResponse,
-  SessionsResponse, SummaryResponse, FriendsResponse, PreviewSeedConfig, SiteAnalyticsOverview, HoursResponse, PanelSettings, PanelRow, ProfilePage, RankResponse,
+  SessionsResponse, SummaryResponse, FriendsResponse, LiteLLMStatus, PreviewSeedConfig, SiteAnalyticsOverview, HoursResponse, PanelSettings, PanelRow, ProfilePage, RankResponse,
 } from "../../../shared/types.ts";
 import { visitorId } from "./visitor.ts";
 
@@ -88,6 +88,7 @@ export const api = {
   logout: () => post<{ ok: true }>("/api/auth/logout"),
   adminOverview: () => get<AdminOverview>("/api/admin/overview"),
   adminPricing: () => get<AdminPricing>("/api/admin/pricing"),
+  refreshPricing: () => post<LiteLLMStatus>("/api/admin/pricing/refresh"),
   adminSettings: () => get<AdminSettings>("/api/admin/settings"),
   siteAnalytics: () => get<SiteAnalyticsOverview>("/api/admin/analytics"),
   analyticsView: (page: string, referrer: string, signIn = false) =>
