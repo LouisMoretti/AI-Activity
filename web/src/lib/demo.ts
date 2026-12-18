@@ -2,7 +2,7 @@
 // of a fictional user, and always labeled "Demonstration data". Never presented as a measurement.
 import { addGroup, emptyValue, explainPrice, groupTokens, periodOf, PRICING_VERSION, type ApiValue, type PriceGroup } from "../../../shared/pricing.ts";
 import { QUOTA_WINDOW_SEC } from "../../../shared/quota-pools.ts";
-import { DEFAULT_ROWS, PANEL_OPTIONS, type HourBucket, type PanelRow, type Profile, type Tool } from "../../../shared/types.ts";
+import { DEFAULT_ROWS, PANEL_OPTIONS, TOOLS, type HourBucket, type PanelRow, type Profile, type Tool } from "../../../shared/types.ts";
 import { lastUtcDays, streaks, type DayPoint } from "./series.ts";
 import {
   POOL_LABELS, toolsFor, WINDOW_LABELS, type DashboardVM, type FigureVM, type Provider,
@@ -15,8 +15,11 @@ import {
  */
 export const DEMO_PROFILE: Profile = { username: "demo", display_name: "Demo preview", avatar_url: null };
 
-type DemoTool = "claude-code" | "codex" | "cursor" | "antigravity";
-const DEMO_TOOLS: DemoTool[] = ["claude-code", "codex", "cursor", "antigravity"];
+// Derived from TOOLS, leaving OpenCode out on purpose: the demo gives it a
+// past conversation (sessions below) but no tokens today, so its card shows
+// history without use today; the other tools carry the day series and totals.
+type DemoTool = Exclude<Tool, "opencode">;
+const DEMO_TOOLS = TOOLS.filter((t): t is DemoTool => t !== "opencode");
 const MODELS: Record<DemoTool, [string, number][]> = {
   "claude-code": [["claude-opus-5-5", 0.7], ["claude-sonnet-5", 0.3]],
   codex: [["gpt-5-codex", 1]],

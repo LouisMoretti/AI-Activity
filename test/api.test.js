@@ -738,7 +738,7 @@ describe("locked server (first account made from the CLI)", () => {
     assert.ok(out.headers.getSetCookie().some((c) => /^__Host-dash_session=;.*Max-Age=0/i.test(c)));
   });
 
-  test("password sign-in and profile editing are gone", async () => {
+  test("pre-v5 password sign-in and profile editing routes are gone", async () => {
     const cookie = await login(srv.base, "admin");
     for (const [p, body] of [
       ["/api/auth/login", { username: "admin", password: "x" }], ["/api/auth/register", { username: "x", password: "y" }],
@@ -2481,15 +2481,21 @@ describe("pricing sources: priority file, LiteLLM, unpriced models (issue #268)"
   };
   /** A fake LiteLLM host: serves `body` (a status code: fails with it), counts downloads. */
   async function priceHost(body) {
+    let current = body;
     let hits = 0;
     const server = http.createServer((q, res) => {
       hits++;
-      if (typeof body === "number") { res.statusCode = body; res.end(); return; }
+      if (typeof current === "number") { res.statusCode = current; res.end(); return; }
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify(body));
+      res.end(JSON.stringify(current));
     });
     await new Promise((r) => server.listen(0, "127.0.0.1", r));
-    return { url: `http://127.0.0.1:${server.address().port}/prices.json`, hits: () => hits, close: () => new Promise((r) => server.close(r)) };
+    return {
+      url: `http://127.0.0.1:${server.address().port}/prices.json`,
+      hits: () => hits,
+      set: (b) => { current = b; },
+      close: () => new Promise((r) => server.close(r)),
+    };
   }
   const muse = (over = {}) => opencodeMessage({ provider_id: "opencode", model_id: "muse-spark-1.3-contributor-free",
     usage: { input_tokens: 1000, output_tokens: 1000, reasoning_tokens: 0, cache_read_tokens: 1000, cache_write_tokens: 0, total_tokens: 3000 }, ...over });
@@ -2557,6 +2563,67 @@ describe("pricing sources: priority file, LiteLLM, unpriced models (issue #268)"
     } finally {
       await srv.stop();
       await host.close();
+    }
+  });
+
+  test("an admin refreshes the LiteLLM list now; a failed download keeps the copy (issue #272)", async () => {
+    const host = await priceHost(LIST);
+    const dir = fs.mkdtempSync(`${os.tmpdir()}/ai-pricing-`);
+    const srv = await startServer({ env: { DB_PATH: `${dir}/t.db`, LITELLM_PRICES_URL: host.url } });
+    try {
+      assert.ok(await waitFor(async () => (await pricing(srv)).litellm.models === 1));
+      const key = (await newDevice(srv.base, "p")).key;
+      const newModel = () => opencodeMessage({ provider_id: "acme", model_id: "newmodel" });
+      await req(srv.base, "POST", "/api/ingest/opencode", { key, body: { messages: [
+        muse(), newModel(), opencodeMessage({ provider_id: "agentrouter", model_id: "glm-5.3" }),
+      ] } });
+      // Unpriced until the list names it.
+      assert.deepEqual((await pricing(srv)).unpriced.map((m) => m.model).sort(), ["acme/newmodel", "agentrouter/glm-5.3"]);
+
+      host.set({
+        ...LIST,
+        "acme/newmodel": { litellm_provider: "acme", mode: "chat", input_cost_per_token: 1 / M, output_cost_per_token: 2 / M,
+          cache_read_input_token_cost: 0.1 / M },
+      });
+      // Admins only (signed in), like the rest of the admin routes.
+      assert.equal((await req(srv.base, "POST", "/api/admin/pricing/refresh", { body: {}, anon: true })).status, 401);
+      const bob = (await register(srv.base, "bob")).cookie;
+      assert.equal((await req(srv.base, "POST", "/api/admin/pricing/refresh", { body: {}, cookie: bob })).status, 403);
+
+      const before = host.hits();
+      const r = await req(srv.base, "POST", "/api/admin/pricing/refresh", { body: {} });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.url, host.url);
+      assert.equal(r.json.models, 2);
+      assert.equal(r.json.error, null);
+      assert.ok(r.json.fetched_at > 0);
+      assert.equal(host.hits(), before + 1);
+      // The new catalog prices acme/newmodel on the next read.
+      const p = await pricing(srv);
+      assert.equal(p.litellm.models, 2);
+      assert.deepEqual(p.unpriced.map((m) => m.model), ["agentrouter/glm-5.3"]);
+
+      // The cached unpriced list follows new usage on its own (issue #274).
+      await req(srv.base, "POST", "/api/ingest/opencode", { key, body: { messages: [
+        opencodeMessage({ provider_id: "vendor", model_id: "thing" }),
+      ] } });
+      assert.deepEqual((await pricing(srv)).unpriced.map((m) => m.model).sort(), ["agentrouter/glm-5.3", "vendor/thing"]);
+
+      // A failed download keeps the copy already there, reports why, and prices the same.
+      const keptAt = r.json.fetched_at;
+      host.set(500);
+      const bad = (await req(srv.base, "POST", "/api/admin/pricing/refresh", { body: {} })).json;
+      assert.equal(bad.error, "HTTP 500");
+      assert.equal(bad.models, 2);
+      assert.equal(bad.fetched_at, keptAt);
+      const after = await pricing(srv);
+      assert.equal(after.litellm.error, "HTTP 500");
+      assert.equal(after.litellm.models, 2);
+      assert.deepEqual(after.unpriced.map((m) => m.model).sort(), ["agentrouter/glm-5.3", "vendor/thing"]);
+    } finally {
+      await srv.stop();
+      await host.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

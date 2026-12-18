@@ -5,8 +5,9 @@
 
 ## 1. What this is
 
-A personal, multi-device dashboard showing **real measured usage** of AI coding
-tools. Current scope: **Claude Code, Codex, Cursor, OpenCode and Antigravity ingestion**.
+A public, multi-account, multi-device dashboard showing **real measured
+usage** of AI coding tools. Current scope: **Claude Code, Codex, Cursor,
+OpenCode and Antigravity ingestion**.
 Cursor uses the activity card too, with no inferred quotas or context.
 OpenCode has no quota of its own: its card shows the conversations active
 now (a reply in the last 10 minutes; listed in creation order so parallel
@@ -1073,8 +1074,8 @@ Components never branch on live vs demo: both sources map into the same
   deletes every account and everything tied to them (usage, quotas,
   deleted ids, devices, collector versions, sessions, settings) and
   rebuilds the empty `users` table strict (`github_id` and `username` NOT
-  NULL and unique, no `password_hash`; the other tables' foreign keys
-  follow it by name), with the id sequences reset. Accounts
+  NULL and unique; the pre-v5 `password_hash` column is gone; the other
+  tables' foreign keys follow it by name), with the id sequences reset. Accounts
   from before could never sign in again. The backup made before the
   upgrade that ran it keeps it all (named after the version that upgrade
   reached, not 5: `-pre-v<N>`, N = `MIGRATIONS.length` then); people sign in with GitHub, make a device key in Settings, and the
@@ -1139,7 +1140,8 @@ Components never branch on live vs demo: both sources map into the same
   copy is missing or a day old, rechecked hourly, kept trimmed in
   `litellm-prices.json` next to the database (atomic write); a failed or
   malformed download keeps the copy in use and shows the error in the
-  admin panel. Text models with input and output rates only, per-token
+  admin panel, whose "Refresh now" (`POST /api/admin/pricing/refresh`,
+  admin only) downloads at once, one download at a time. Text models with input and output rates only, per-token
   costs above $1,000 per million dropped; its `_priority` / `_flex` /
   `_above_<N>k_tokens` / `_above_1hr` fields map to Fast, Flex, long
   context (every `<N>` of a model, e.g. Gemini's 128K and 200K) and 1-hour
@@ -1198,8 +1200,9 @@ npm run restore -- data/backups/dashboard-20260925-134052.db   # server stopped
 - Copy the backups **off the machine** too, or they die with its disk:
   e.g. `rsync -a data/backups/ backup-host:ai-activity/` or `rclone sync
   data/backups remote:ai-activity` (an rclone `crypt` remote encrypts
-  them). Backups hold session and device key hashes (and, before v5, password hashes) and the
-  copyable device keys: the destination must be private.
+  them). Backups hold session and device key hashes and the copyable
+  device keys; a backup made before migration 5 (pre-v5 data) also holds
+  password hashes. The destination must be private.
 - `restore` checks the backup (integrity, schema not newer than the code),
   refuses while anything has the database open (it must leave WAL mode,
   which needs every other connection gone), saves the current database as
@@ -1621,10 +1624,13 @@ Viewer (cookie session after a GitHub sign-in; every viewer API answers
   `POST /api/account/delete {confirm}` (`DELETE_ACCOUNT_PHRASE`,
   `"delete my account"`; same checks) deletes the account and everything
   tied to it in one transaction: usage, quotas, deleted ids, devices and
-  their keys, every session, the user row (its username becomes free) →
-  `{ok, deleted: {events, quotas, devices}}`. The last enabled admin gets
-  `409` (checked inside the transaction): make another account admin
-  first. The client then signs out.
+  their keys, every session, the user row → `{ok, deleted: {events, quotas,
+  devices}}`. The account is local to this server: signing in again later
+  with the same GitHub account creates a new, empty one, and the GitHub
+  login itself is managed by GitHub, not here (nothing is reserved or
+  released by this site). The last enabled admin gets `409` (checked inside
+  the transaction): make another account admin first. The client then signs
+  out.
   Both erase for real: `secure_delete` zeroes the freed pages and the WAL
   is truncated after (`erasing` in `queries.ts`; best effort: a reader
   holding an old snapshot keeps the WAL until the next checkpoint
@@ -1634,8 +1640,8 @@ Viewer (cookie session after a GitHub sign-in; every viewer API answers
   or account (admins included). Both run synchronously and hold up every
   other request while they work (seconds for hundreds of thousands of
   events), and `deleted_events` keeps one id per deleted message until
-  the account goes: fine for a personal instance, to bound if it ever
-  serves many accounts.
+  the account goes: fine for a public instance at this scale, to bound if
+  it ever serves many accounts.
 - Admin only (`403` otherwise): `GET /api/users`, `POST /api/users/:id/admin {is_admin}` (grant or remove admin
   rights, never your own, so an admin always remains),
   `POST /api/users/:id/disable|enable`. A disabled account cannot sign
@@ -1659,7 +1665,10 @@ Viewer (cookie session after a GitHub sign-in; every viewer API answers
   `GET /api/admin/pricing` → `{pricing_version, priority: {prices,
   aliases}, litellm: {url, fetched_at, models, error}, unpriced: [{tool,
   model, reason, tokens, events, accounts, last_seen}]}` (all accounts, all
-  time, most tokens first): what to add to `shared/pricing.json`.
+  time, most tokens first): what to add to `shared/pricing.json`. The
+  unpriced scan is cached until usage or the LiteLLM catalog changes;
+  `POST /api/admin/pricing/refresh` downloads the list now and returns its
+  `{url, fetched_at, models, error}` status.
   `GET /api/admin/settings` → `{signup_open}`, `POST /api/admin/settings
   {signup_open}` opens or closes account creation (stored in `settings`;
   open by default). Closing it never affects existing accounts.

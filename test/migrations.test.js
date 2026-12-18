@@ -256,6 +256,7 @@ describe("versioned migrations", () => {
     const old = new Database(t.file);
     for (const m of MIGRATIONS.slice(0, 4)) m(old);
     old.pragma("user_version = 4");
+    // Pre-v5 accounts carry password hashes; migration 5 must rebuild users without them.
     old.prepare("UPDATE users SET username = 'louis', display_name = 'Louis', password_hash = 'scrypt$32768$8$1$salt$hash', is_admin = 1 WHERE id = 1").run();
     old.prepare("INSERT INTO users (id, username, password_hash, created_at) VALUES (2, 'bob', 'scrypt$32768$8$1$salt$hash2', 0)").run();
     old.prepare("INSERT INTO devices (id, user_id, name, key_hash, key_prefix, created_at) VALUES (1, 2, 'laptop', 'hash', 'ak_', 0)").run();

@@ -10,6 +10,8 @@
   // what to add to shared/pricing.json next (a rate or an alias).
   let p = $state<AdminPricing | null>(null);
   let error = $state("");
+  let notice = $state("");
+  let refreshing = $state(false);
 
   onMount(async () => {
     try {
@@ -18,6 +20,23 @@
       error = (e as Error).message;
     }
   });
+
+  async function refreshNow() {
+    if (refreshing) return;
+    refreshing = true;
+    error = notice = "";
+    try {
+      const status = await api.refreshPricing();
+      // Unpriced models may now be priced: read the panel again.
+      p = await api.adminPricing();
+      if (status.error) error = `LiteLLM download failed: ${status.error}`;
+      else notice = `Downloaded ${fmtCompact(status.models)} priced models.`;
+    } catch (e) {
+      error = (e as Error).message;
+    } finally {
+      refreshing = false;
+    }
+  }
 
   const litellmNote = $derived.by(() => {
     const l = p?.litellm;
@@ -29,6 +48,7 @@
 </script>
 
 {#if error}<p class="error" role="alert">{error}</p>{/if}
+{#if notice}<p class="ok" role="status">{notice}</p>{/if}
 {#if p}
   <div class="sources">
     <div class="source">
@@ -37,7 +57,13 @@
         {p.priority.aliases} {p.priority.aliases === 1 ? "alias" : "aliases"}. Checked first.</small>
     </div>
     <div class="source">
-      <strong>LiteLLM price list</strong>
+      <div class="source-head">
+        <strong>LiteLLM price list</strong>
+        <button type="button" disabled={refreshing || !p.litellm.url} onclick={refreshNow}
+          title={p.litellm.url ? "Download the LiteLLM price list now" : "Off: LITELLM_PRICES_URL is empty"}>
+          {refreshing ? "Refreshing…" : "Refresh now"}
+        </button>
+      </div>
       <small class:warn={p.litellm.error}>{litellmNote} Used for models the priority file lacks, shown as unverified.</small>
     </div>
   </div>
@@ -71,7 +97,10 @@
 
 <style>
   .sources { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 12px; }
-  .source { border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: grid; gap: 4px; }
+  .source { border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; display: grid; gap: 4px; align-content: start; }
+  .source-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .source-head button { border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 4px 9px; font-size: 12px; }
+  .source-head button:disabled { opacity: .5; cursor: default; }
   .source strong { font-weight: 500; }
   .source small, .hint { font-size: 12px; color: var(--muted); }
   .warn { color: var(--warn) !important; }
@@ -87,6 +116,7 @@
   .row:not(.head) .reason { color: var(--muted); }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
   .error { color: var(--warn); font-size: 13px; }
+  .ok { color: var(--ok); font-size: 13px; }
   @media (max-width: 640px) {
     .row { grid-template-columns: minmax(0, 1fr) 70px; }
     .row .reason, .row span:nth-child(4), .row span:nth-child(5) { display: none; }

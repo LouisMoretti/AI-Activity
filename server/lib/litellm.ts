@@ -9,22 +9,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { catalogOf, DEFAULT_LITELLM_URL, toEntry } from "../../shared/litellm.ts";
 import type { Catalog } from "../../shared/pricing.ts";
+import type { LiteLLMStatus } from "../../shared/types.ts";
 
 export { catalogOf, DEFAULT_LITELLM_URL, toEntry };
 
 const REFRESH_SEC = 86400;
 const MAX_BYTES = 50 * 1024 * 1024;
-
-export interface LiteLLMStatus {
-  /** Where the list is downloaded from; null: the fallback catalog is off. */
-  url: string | null;
-  /** When the copy in use was downloaded; null: none yet. */
-  fetched_at: number | null;
-  /** Priced text models in it. */
-  models: number;
-  /** Why the last download failed (the copy in use stays), or null. */
-  error: string | null;
-}
 
 /** The fallback catalog of this server, refreshed in the background. */
 export interface LiteLLM {

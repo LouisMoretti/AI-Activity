@@ -1,7 +1,10 @@
+import { TOOLS } from "../../../shared/types.ts";
 import { installCommand } from "./clipboard.ts";
+import { TOOL_META } from "./view-model.ts";
 
 /** A reviewable prompt. The installer, not the page, detects the tools present. */
 export function setupPrompt(key: string, origin: string): string {
+  const tools = TOOLS.map((tool) => TOOL_META[tool].name).join(", ");
   return `Set up AI Activity's collectors on this device. Check which operating system and shell this device uses, then run exactly one of these commands as the user who runs the AI tools (no sudo or administrator shell). If your environment is different from the device that needs collection, ask me where to run it. Python 3 is required.
 
 Linux or macOS (sh):
@@ -10,7 +13,7 @@ ${installCommand(key, "unix", origin)}
 Windows (PowerShell):
 ${installCommand(key, "windows", origin)}
 
-The installer automatically finds supported tools on this device: Claude Code, Codex, Cursor, Antigravity and OpenCode. Do not set AI_ACTIVITY_TOOLS or choose collectors in advance. Review the installer script from ${origin} if needed before running it. Preserve existing settings and hooks. If a configuration file is invalid, explain the problem and ask before changing it. The installer is safe to rerun.
+The installer automatically finds supported tools on this device: ${tools}. Do not set AI_ACTIVITY_TOOLS or choose collectors in advance. Review the installer script from ${origin} if needed before running it. Preserve existing settings and hooks. If a configuration file is invalid, explain the problem and ask before changing it. The installer is safe to rerun.
 
 The device key is an ingestion credential. Keep it in local collector configuration and send it only to this dashboard's ingest endpoint. Never put it in a URL, print it in your response, commit it, or send it to another service. Do not quote either command in your response because both contain the key.
 

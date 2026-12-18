@@ -1,5 +1,6 @@
 -- A database at user_version 0, as the server left it before versioned
 -- migrations (#87): schema dumped from the old migrate(), plus some rows.
+-- Pre-v5 data: users still carry password_hash, which migration 5 drops.
 CREATE TABLE users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       created_at INTEGER NOT NULL
