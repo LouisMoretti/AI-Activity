@@ -263,7 +263,13 @@ to the owner). `GITHUB_TOKEN` starts no `pull_request` workflow, so the job
 dispatches CI (`ci.yml` has `workflow_dispatch` for this) and the smoke on
 the new pins on that branch: the required checks show on the PR. Only that
 job gets `contents`, `pull-requests`, `issues` and `actions: write`. No
-secret is used.
+secret is used. A weekly Pricing drift workflow (`.github/workflows/pricing-drift.yml`,
+`scripts/pricing-drift.ts`, `shared/pricing-drift.ts`) compares the verified
+rates in `shared/pricing.json` with LiteLLM's list (same provider and model
+only, differences above $0.005 per million tokens, new models in the priced
+lines) and opens or comments on one issue (`enhancement`, `infra`) with the
+official pages to check; it never edits the file and fails without opening an
+issue on a download, parse or validation error.
 Every action is pinned by commit SHA, its version in a comment
 (`uses: actions/checkout@<sha> # v7.0.1`): a moved tag cannot change the
 action code that runs next to the deploy keys or `preview-fork.yml`'s
