@@ -13,8 +13,9 @@ Installs the collectors of the tools found on this machine (or those listed
 in AI_ACTIVITY_TOOLS, e.g. "claude-code,codex"), with the server URL and
 device key filled in. The key comes from the environment, never from a URL.
 Existing ~/.claude/settings.json, ~/.codex/hooks.json, ~/.cursor/hooks.json and
-~/.gemini/config/hooks.json keep their other entries; running it again only
-updates what changed. Messages stay ASCII: a Windows console may not print
+~/.gemini/config/hooks.json keep their other entries (CODEX_HOME and
+GEMINI_CLI_HOME replace ~/.codex and ~/.gemini, XDG_CONFIG_HOME ~/.config for
+OpenCode); running it again only updates what changed. Messages stay ASCII: a Windows console may not print
 anything else.
 """
 import json
@@ -437,7 +438,9 @@ def main():
     if "cursor" in done:
         say("Cursor: check the hook in Settings > Hooks; only new Agent turns with measured token counts are collected")
     if "antigravity" in done:
-        say("Antigravity: restart it and check that the ai-activity hook is enabled (/hooks)")
+        say("Antigravity: restart it and check that the ai-activity hook is enabled (/hooks in the CLI, "
+            "Settings > Customizations > Hooks in the app); quotas stay off unless "
+            "AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1 is set in the environment the hooks run in")
     if "opencode" in done:
         say("OpenCode: restart it to load the plugin")
 
