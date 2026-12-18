@@ -17,11 +17,55 @@ the upload (Linux, macOS, Windows):
 --worker alone collects the tokens in the foreground (errors on stderr).
 
 How far each file was sent is kept in ~/.cache/ai-activity/offsets.json, per
-server and device key (a new one gets the whole history), and only moves
-forward once the server accepted everything, so nothing is lost while the
-server is down. Delete that file to send everything again (the server
-stores each message id once).
+server and device key (a new one gets the whole history). The offsets of a
+run are saved once, after the server accepted every batch of that run, never
+per batch or per file: nothing is lost while the server is down or refuses,
+but a run cut short (a refusal, the 15-minute limit, a crash) sends its whole
+pass again next time (the server stores each message id once). Delete that
+file to send everything again.
 """
+import os
+import subprocess
+import sys
+
+
+def launch_worker(status, *flags):
+    """Run this script again with --worker (and flags), detached, handing it status on stdin."""
+    options = {"start_new_session": True}
+    if os.name == "nt":
+        options = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                   | subprocess.CREATE_BREAKAWAY_FROM_JOB}
+    args = [sys.executable, os.path.abspath(__file__), "--worker", *flags]
+    streams = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        worker = subprocess.Popen(args, **streams, **options)
+    except OSError as error:
+        # Some Windows jobs forbid breakaway: keep the console/group detachment.
+        if os.name != "nt" or getattr(error, "winerror", None) != 5:
+            raise
+        options["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
+        worker = subprocess.Popen(args, **streams, **options)
+    worker.stdin.write(status)
+    worker.stdin.close()
+
+
+if __name__ == "__main__" and "--worker" not in sys.argv:
+    # The launcher (a hook, or the status line) is all Claude Code waits for,
+    # and runs every few seconds: it imports nothing else (about 80 of the
+    # 125 ms the whole script took to start, on a 3.2 GHz desktop) and leaves
+    # the work to the worker.
+    try:
+        # The status line's JSON is a few KB: anything past 1 MB is not it.
+        status = sys.stdin.buffer.read(1 << 20)
+        if "--hook" in sys.argv:
+            launch_worker(b"")  # the hook's JSON is never sent: the worker reads every transcript
+        else:
+            launch_worker(status, "--status")
+    except Exception as e:  # never break the status line or a hook; retried next time
+        print("ai-activity claude-code collector: %s" % e, file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
+
 import _thread
 import contextlib
 import datetime
@@ -29,15 +73,10 @@ import errno
 import glob
 import hashlib
 import json
-import os
 import signal
-import subprocess
-import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 if os.name == "nt":
     import msvcrt
@@ -46,7 +85,7 @@ else:
 
 # Bump on every change to this file, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 4
+VERSION = 5
 COLLECTOR = {"name": "claude-code", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
@@ -133,13 +172,17 @@ def read(path, offset):
     return found, offset + end
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    # Never redirect a device bearer key to a different destination.
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
 def post(body):
+    # urllib.request pulls in http, ssl and email (about 40 ms): only a run
+    # that posts pays for it, not one that finds nothing new.
+    import urllib.error
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        # Never redirect a device bearer key to a different destination.
+        def redirect_request(self, *args, **kwargs):
+            return None
+
     req = urllib.request.Request(
         SERVER.rstrip("/") + "/api/ingest/claude-code", data=json.dumps(dict(body, collector=COLLECTOR)).encode(),
         headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
@@ -450,36 +493,9 @@ def report(status):
     drain_status()
 
 
-def launch_worker(status, *flags):
-    """Run this script again with --worker (and flags), detached, handing it status on stdin."""
-    options = {"start_new_session": True}
-    if os.name == "nt":
-        options = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-                   | subprocess.CREATE_BREAKAWAY_FROM_JOB}
-    args = [sys.executable, os.path.abspath(__file__), "--worker", *flags]
-    streams = dict(stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if __name__ == "__main__":  # a worker: the launcher above has already exited for any other run
     try:
-        worker = subprocess.Popen(args, **streams, **options)
-    except OSError as error:
-        # Some Windows jobs forbid breakaway: keep the console/group detachment.
-        if os.name != "nt" or getattr(error, "winerror", None) != 5:
-            raise
-        options["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
-        worker = subprocess.Popen(args, **streams, **options)
-    worker.stdin.write(status)
-    worker.stdin.close()
-
-
-if __name__ == "__main__":
-    try:
-        if "--worker" not in sys.argv:
-            # The status line's JSON is a few KB: anything past 1 MB is not it.
-            status = sys.stdin.buffer.read(1 << 20)
-            if "--hook" in sys.argv:
-                launch_worker(b"")  # the hook's JSON is never sent: the worker reads every transcript
-            else:
-                launch_worker(status, "--status")
-        elif "--status" in sys.argv:
+        if "--status" in sys.argv:
             with time_limit(900):
                 report(first_dict(sys.stdin.buffer.read(1 << 20).decode("utf-8", "replace")))
         else:

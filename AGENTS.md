@@ -497,6 +497,18 @@ part of `npm test`: they need a browser (`npx playwright install chromium`,
 `npx playwright install --with-deps chromium` on a bare Linux, as CI does;
 or set `CHROMIUM_PATH` to a local Chromium, e.g. `nix-shell -p chromium` on
 NixOS). CI runs them in the `browser` job.
+Overhead benchmark (issue #241, Linux only, not part of `npm test`):
+`node scripts/bench/claude-code.ts` runs the real Claude Code collector's
+hooks and status line against a throwaway server (through a proxy that
+counts requests and can refuse, slow down or hang) on synthetic
+`~/.claude/projects` of several sizes, with `scripts/bench/process-meter.py`
+measuring each process, detached workers included (CPU time and peak RSS
+from `wait4`, I/O counters, process overlap) and prints median (max)
+tables. Compare CPU and RSS, not wall clock: other jobs share the machine.
+`--reps`, `--sizes`, `--only` pick what runs, `--json` saves the figures,
+`COLLECTOR_SCRIPT=<file>` measures another copy (an earlier version); the
+default run takes ~15 minutes and ~1 GB of free disk (`BENCH_DIR`). Windows
+and macOS are not covered (the meter uses `/proc` and a child subreaper).
 Types: `npm run typecheck` (tsc for server, svelte-check for web). The
 server is checked by TypeScript 7 (the native compiler, installed as the
 `typescript-7` alias); `typescript` stays on 6 for `svelte-check`, which
@@ -913,6 +925,23 @@ Components never branch on live vs demo: both sources map into the same
   (`--worker`; `--worker --status` handed the status line's JSON), so
   Claude Code cancelling them does not kill the upload. It replaced a
   `setsid -f python3 -c` one-liner and kept its offsets file and lock.
+  Claude Code waits for that launcher, so it imports only `os`, `subprocess`
+  and `sys` before it exits (`launch_worker`, above every other import), and
+  the worker imports `urllib.request` (http, ssl, email: ~40 ms) only when
+  it posts. Budgets, from `scripts/bench/claude-code.ts` on a 3.2 GHz
+  desktop with Python 3.13 (issue #241; other machines and Windows/macOS
+  not measured): hook or status line command ≤ 100 ms median, ≤ 150 ms
+  worst, ≤ 100 CPU-ms, ≤ 25 MB (measured 65-73 ms, 16 MB); a run with
+  nothing new ≤ 0.2 CPU-s up to 500 transcript files (≤ 0.6 s at 5,000;
+  the offsets file is rewritten each time), no request, ≤ 30 MB (0.09-0.12
+  s, 20 MB); a few new messages ≤ 0.3 CPU-s and one request (0.17-0.21 s);
+  first import ≤ 0.15 CPU-s + 0.25 ms per message id + 8 ms per MB of
+  transcripts, one request per 400 ids (10,000 ids in 527 MB: 5 s, 25
+  requests; 100,000 ids: 21 s of CPU in 103 s, bound by the server); peak
+  RSS ≤ 30 MB + 4 KB per id (64 MB at 10,000 ids, 314 MB at 100,000).
+  Known over budget: a single transcript costs ~3× its size in RSS (211
+  MB: 625 MB) and a refusing server makes every hook re-read the whole
+  history (follow-ups #341 to #344).
 - Every collector keeps its progress (`offsets.json`, `codex.json`,
   `opencode.json`, `antigravity.json`; Cursor uses `cursor.db`) per target:
   JSON `{"targets": {"<fp>": {…}}}`, or Cursor's `targets` table.
