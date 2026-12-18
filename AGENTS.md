@@ -1615,10 +1615,13 @@ Viewer (cookie session after a GitHub sign-in; every viewer API answers
   `POST /api/account/delete {confirm}` (`DELETE_ACCOUNT_PHRASE`,
   `"delete my account"`; same checks) deletes the account and everything
   tied to it in one transaction: usage, quotas, deleted ids, devices and
-  their keys, every session, the user row (its username becomes free) →
-  `{ok, deleted: {events, quotas, devices}}`. The last enabled admin gets
-  `409` (checked inside the transaction): make another account admin
-  first. The client then signs out.
+  their keys, every session, the user row → `{ok, deleted: {events, quotas,
+  devices}}`. The account is local to this server: signing in again later
+  with the same GitHub account creates a new, empty one, and the GitHub
+  login itself is managed by GitHub, not here (nothing is reserved or
+  released by this site). The last enabled admin gets `409` (checked inside
+  the transaction): make another account admin first. The client then signs
+  out.
   Both erase for real: `secure_delete` zeroes the freed pages and the WAL
   is truncated after (`erasing` in `queries.ts`; best effort: a reader
   holding an old snapshot keeps the WAL until the next checkpoint

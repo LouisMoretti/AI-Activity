@@ -28,9 +28,10 @@
 
   <DangerAction title="Delete my account" flow={account} {onreauth}
     actionLabel="Delete my account…" confirmLabel="Delete my account">
-    Deletes your account and everything tied to it: your activity, quotas, profile, devices and their
-    keys (the collectors on your machines are refused from then on) and every session. Your username
-    becomes free for anyone to take. Server backups made before keep a copy until they are pruned (about
+    Deletes your account on this server and everything tied to it: your activity, quotas, profile, devices
+    and their keys (the collectors on your machines are refused from then on) and every session. Signing in
+    again later with the same GitHub account creates a new, empty account; your GitHub login itself is
+    managed by GitHub, not this site. Server backups made before keep a copy until they are pruned (about
     four weeks) or an admin deletes them. The last admin cannot leave: make another account admin first.
   </DangerAction>
 </div>
