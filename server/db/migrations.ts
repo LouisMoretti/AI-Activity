@@ -162,8 +162,9 @@ function githubAccounts(db: DB): void {
     DELETE FROM viewer_sessions;
     DELETE FROM settings;
     -- Empty, so rebuilt strict: every account has a GitHub id and a
-    -- username (no pre-accounts placeholder, no password). The other
-    -- tables' foreign keys name "users" and follow the new table.
+    -- username (no pre-accounts placeholder; the pre-v5 password_hash
+    -- column is gone). The other tables' foreign keys name "users" and
+    -- follow the new table.
     DROP TABLE users;
     CREATE TABLE users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -360,7 +361,8 @@ function baseline(db: DB): void {
   if (!columns(db, "devices").has("key")) db.exec("ALTER TABLE devices ADD COLUMN key TEXT");
 
   // Accounts: the pre-accounts single user (id 1) keeps all its data and
-  // gets a username once the first account is set up.
+  // gets a username once the first account is set up. `password_hash` is
+  // the pre-v5 column (migration 5 rebuilds users without it).
   const userCols = columns(db, "users");
   for (const [col, type] of [
     ["username", "TEXT"],

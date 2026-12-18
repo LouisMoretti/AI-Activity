@@ -5,8 +5,9 @@
 
 ## 1. What this is
 
-A personal, multi-device dashboard showing **real measured usage** of AI coding
-tools. Current scope: **Claude Code, Codex, Cursor, OpenCode and Antigravity ingestion**.
+A public, multi-account, multi-device dashboard showing **real measured
+usage** of AI coding tools. Current scope: **Claude Code, Codex, Cursor,
+OpenCode and Antigravity ingestion**.
 Cursor uses the activity card too, with no inferred quotas or context.
 OpenCode has no quota of its own: its card shows the conversations active
 now (a reply in the last 10 minutes; listed in creation order so parallel
@@ -1067,8 +1068,8 @@ Components never branch on live vs demo: both sources map into the same
   deletes every account and everything tied to them (usage, quotas,
   deleted ids, devices, collector versions, sessions, settings) and
   rebuilds the empty `users` table strict (`github_id` and `username` NOT
-  NULL and unique, no `password_hash`; the other tables' foreign keys
-  follow it by name), with the id sequences reset. Accounts
+  NULL and unique; the pre-v5 `password_hash` column is gone; the other
+  tables' foreign keys follow it by name), with the id sequences reset. Accounts
   from before could never sign in again. The backup made before the
   upgrade that ran it keeps it all (named after the version that upgrade
   reached, not 5: `-pre-v<N>`, N = `MIGRATIONS.length` then); people sign in with GitHub, make a device key in Settings, and the
@@ -1192,8 +1193,9 @@ npm run restore -- data/backups/dashboard-20260925-134052.db   # server stopped
 - Copy the backups **off the machine** too, or they die with its disk:
   e.g. `rsync -a data/backups/ backup-host:ai-activity/` or `rclone sync
   data/backups remote:ai-activity` (an rclone `crypt` remote encrypts
-  them). Backups hold session and device key hashes (and, before v5, password hashes) and the
-  copyable device keys: the destination must be private.
+  them). Backups hold session and device key hashes and the copyable
+  device keys; a backup made before migration 5 (pre-v5 data) also holds
+  password hashes. The destination must be private.
 - `restore` checks the backup (integrity, schema not newer than the code),
   refuses while anything has the database open (it must leave WAL mode,
   which needs every other connection gone), saves the current database as
@@ -1628,8 +1630,8 @@ Viewer (cookie session after a GitHub sign-in; every viewer API answers
   or account (admins included). Both run synchronously and hold up every
   other request while they work (seconds for hundreds of thousands of
   events), and `deleted_events` keeps one id per deleted message until
-  the account goes: fine for a personal instance, to bound if it ever
-  serves many accounts.
+  the account goes: fine for a public instance at this scale, to bound if
+  it ever serves many accounts.
 - Admin only (`403` otherwise): `GET /api/users`, `POST /api/users/:id/admin {is_admin}` (grant or remove admin
   rights, never your own, so an admin always remains),
   `POST /api/users/:id/disable|enable`. A disabled account cannot sign

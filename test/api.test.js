@@ -738,7 +738,7 @@ describe("locked server (first account made from the CLI)", () => {
     assert.ok(out.headers.getSetCookie().some((c) => /^__Host-dash_session=;.*Max-Age=0/i.test(c)));
   });
 
-  test("password sign-in and profile editing are gone", async () => {
+  test("pre-v5 password sign-in and profile editing routes are gone", async () => {
     const cookie = await login(srv.base, "admin");
     for (const [p, body] of [
       ["/api/auth/login", { username: "admin", password: "x" }], ["/api/auth/register", { username: "x", password: "y" }],
