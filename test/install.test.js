@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { startServer, newDevice, req, asNewClient, running, tempHome, PYTHON } from "./helpers.js";
+import { TOOLS } from "../shared/types.ts";
 
 const WINDOWS = process.platform === "win32";
 const README = fs.readFileSync(new URL("../README.md", import.meta.url), "utf8").replaceAll("\r\n", "\n");
@@ -22,6 +23,16 @@ const CODEX_HOOKS = JSON.parse(jsonBlocks(between("## Send Codex usage", "## Sen
 const ANTIGRAVITY_HOOK = JSON.parse(jsonBlocks(between("## Send Antigravity usage", "## Send OpenCode"))[0])["ai-activity"];
 const source = (f) => fs.readFileSync(new URL(`../collectors/${f}`, import.meta.url), "utf8");
 const PLUGIN = source("opencode-plugin.js");
+
+test("install.py's TOOLS mirrors shared/types.ts TOOLS", () => {
+  const line = source("install.py").match(/^TOOLS = \(([^)]*)\)/m);
+  assert.ok(line, "TOOLS tuple in collectors/install.py");
+  const tools = [...line[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(tools, [...TOOLS]);
+  const names = source("install.py").match(/^NAMES = \{([^}]*)\}/m);
+  assert.ok(names, "NAMES mapping in collectors/install.py");
+  assert.deepEqual([...names[1].matchAll(/"([^"]+)":/g)].map((m) => m[1]), [...TOOLS]);
+});
 
 test("Windows Claude hooks use direct arguments and upgrade shell-form handlers", async () => {
   const home = tempHome("ai-activity Claude spaced-path-");
