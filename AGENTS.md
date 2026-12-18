@@ -499,6 +499,13 @@ servers, the time limit, concurrent hooks and a run waiting for a lock, and
 checks that every response is stored once with the generated token counts.
 It never touches the real home. Windows and macOS are not measured. Not part of
 `npm test`; its results are in the pull request that added it.
+Collector overhead (issue #244): `node scripts/bench/antigravity.ts` measures
+`collectors/antigravity.py` on synthetic data in a throwaway home with a real
+throwaway server (hook latency apart from the detached worker, CPU time, peak
+memory, bytes read and written, requests, first import against steady state,
+bursts of hooks, slow, refusing and stuck servers, busy databases, a stubbed
+`agy`) and prints markdown tables (median and max of several runs). Linux
+only; not part of `npm test` or CI. Its header lists the budgets.
 Browser tests: `npm run test:browser` (after `npm run build`) runs
 `test/browser/*.test.js` in a real Chromium through Playwright (the
 `playwright` library under `node --test`, no other runner), against a test
@@ -1096,7 +1103,11 @@ Components never branch on live vs demo: both sources map into the same
   `PostInvocation` hook, answers `{}`) and `--hook` (`Stop`, answers
   `{"decision":"stop"}`): both start a detached `--hook-worker`, unless the
   environment says it is the quota probe
-  (`AI_ACTIVITY_ANTIGRAVITY_QUOTA_PROBE=1`), and exit 0. The worker holds
+  (`AI_ACTIVITY_ANTIGRAVITY_QUOTA_PROBE=1`), and exit 0. Both run from the
+  top of the file, before the imports the collecting needs (urllib, sqlite3,
+  ssl…: about two thirds of the start-up time), so keep everything a hook
+  needs above that line, and import nothing heavy there. The URL opener
+  is built once per process (it loads the CA certificates). The worker holds
   `antigravity-waiter.lock` until it has `antigravity.lock` (one active, one
   waiting), then waits two seconds for the metadata to land. Run without
   flags it collects in the foreground (no time limit, exit 1 on failure).
