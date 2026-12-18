@@ -10,18 +10,68 @@ uncached input in 1.4.2, cached in 1.4.5, thinking in 1.4.9, text in 1.4.10;
 Only standard protobuf timestamps are accepted; opaque timestamp layouts
 are skipped with a diagnostic, never dated using file mtime or import time.
 """
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+MAX_BLOB = 1024 * 1024
+
+
+def launch_worker():
+    options = {"start_new_session": True}
+    if os.name == "nt":
+        options = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                   | subprocess.CREATE_BREAKAWAY_FROM_JOB}
+    args = [sys.executable, str(Path(__file__).resolve()), "--hook-worker"]
+    streams = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        subprocess.Popen(args, **streams, **options)
+    except OSError as error:
+        # Some Windows jobs forbid breakaway. Keep console/group detachment;
+        # scheduled/manual retries cover hosts that terminate their entire job.
+        if os.name != "nt" or getattr(error, "winerror", None) != 5:
+            raise
+        options["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
+        subprocess.Popen(args, **streams, **options)
+
+
+def hook():
+    # Consume the hook payload locally, never forward transcript/workspace paths.
+    try:
+        sys.stdin.read(MAX_BLOB)
+    except Exception:
+        pass
+    if os.environ.get("AI_ACTIVITY_ANTIGRAVITY_QUOTA_PROBE") != "1":
+        try:
+            launch_worker()
+        except OSError:
+            # A process limit or missing interpreter must not break the
+            # app's hook protocol. A manual/scheduled pass can retry.
+            print("ai-activity antigravity: worker launch failed; retry manually or on next hook",
+                  file=sys.stderr)
+    # PostInvocation must not inject steps or change execution flow.
+    # Antigravity's Stop contract requires a decision; only "continue"
+    # re-enters the loop, and every other value permits the normal stop:
+    # https://antigravity.google/docs/hooks/#stop
+    print('{}' if "--post-invocation" in sys.argv else '{"decision":"stop"}')
+
+
+# The hooks block the app, so they answer before the imports below (urllib,
+# sqlite3, ssl... about two thirds of the startup time, issue #244). Everything
+# they need is above; the worker, which does the collecting, imports the rest.
+if __name__ == "__main__" and ("--hook" in sys.argv or "--post-invocation" in sys.argv):
+    hook()
+    sys.exit(0)
+
 import contextlib
 import datetime
 import errno
 import hashlib
 import json
-import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
-import subprocess
-import sys
 import time
 import tempfile
 import urllib.error
@@ -31,12 +81,11 @@ from email.utils import parsedate_to_datetime
 
 # Bump on every change to this file, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 5
+VERSION = 6
 COLLECTOR = {"name": "antigravity", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
 ID = re.compile(r"^[A-Za-z0-9_-]{1,200}$")
-MAX_BLOB = 1024 * 1024
 MIN_AGY = (1, 1, 11)  # first agy with a print-mode /usage command
 MIN_AGY_USAGE = (1, 5, 22)  # first agy with `agy usage --json` (no prompt, no model)
 MAX_USAGE_JSON = 256 * 1024
@@ -564,13 +613,26 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_opener = None
+
+
+def opener():
+    # build_opener() loads the system CA certificates (about 30 ms of CPU and a
+    # 200+ KB read, even for an http URL) and each upload is one request per
+    # database: build it once per process (issue #244).
+    global _opener
+    if _opener is None:
+        _opener = urllib.request.build_opener(NoRedirect)
+    return _opener
+
+
 def upload(payload, state, retry_key):
     """POST one batch; HTTP 429/503 store the server's Retry-After in state[retry_key]."""
     request = urllib.request.Request(SERVER.rstrip("/") + "/api/ingest/antigravity",
         data=json.dumps(dict(payload, collector=COLLECTOR)).encode(),
         headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
     try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=30) as response:
+        with opener().open(request, timeout=30) as response:
             result = json.loads(response.read(MAX_BLOB + 1))
     except urllib.error.HTTPError as error:
         if error.code == 426:  # too old for this server: nothing is accepted until updated
@@ -764,50 +826,12 @@ def hook_worker():
         collect(on_locked=ready)
 
 
-def launch_worker():
-    options = {"start_new_session": True}
-    if os.name == "nt":
-        options = {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-                   | subprocess.CREATE_BREAKAWAY_FROM_JOB}
-    args = [sys.executable, str(Path(__file__).resolve()), "--hook-worker"]
-    streams = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        subprocess.Popen(args, **streams, **options)
-    except OSError as error:
-        # Some Windows jobs forbid breakaway. Keep console/group detachment;
-        # scheduled/manual retries cover hosts that terminate their entire job.
-        if os.name != "nt" or getattr(error, "winerror", None) != 5:
-            raise
-        options["creationflags"] &= ~subprocess.CREATE_BREAKAWAY_FROM_JOB
-        subprocess.Popen(args, **streams, **options)
-
-
 if __name__ == "__main__":
-    if "--hook" in sys.argv or "--post-invocation" in sys.argv:
-        # Consume the hook payload locally, never forward transcript/workspace paths.
-        try:
-            sys.stdin.read(MAX_BLOB)
-        except Exception:
-            pass
-        if os.environ.get("AI_ACTIVITY_ANTIGRAVITY_QUOTA_PROBE") != "1":
-            try:
-                launch_worker()
-            except OSError:
-                # A process limit or missing interpreter must not break the
-                # app's hook protocol. A manual/scheduled pass can retry.
-                print("ai-activity antigravity: worker launch failed; retry manually or on next hook",
-                      file=sys.stderr)
-        # PostInvocation must not inject steps or change execution flow.
-        # Antigravity's Stop contract requires a decision; only "continue"
-        # re-enters the loop, and every other value permits the normal stop:
-        # https://antigravity.google/docs/hooks/#stop
-        print('{}' if "--post-invocation" in sys.argv else '{"decision":"stop"}')
-    else:
-        try:
-            if "--hook-worker" in sys.argv:
-                hook_worker()
-            else:
-                collect()
-        except Exception:
-            print("ai-activity antigravity: collector did not complete; retry on next run", file=sys.stderr)
-            sys.exit(1)
+    try:
+        if "--hook-worker" in sys.argv:
+            hook_worker()
+        else:
+            collect()
+    except Exception:
+        print("ai-activity antigravity: collector did not complete; retry on next run", file=sys.stderr)
+        sys.exit(1)

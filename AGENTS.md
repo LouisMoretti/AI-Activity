@@ -486,6 +486,13 @@ meter levels and `test/cli-env.test.js` the environment the real CLI smoke
 gives the tools. Lists that must follow a source of truth are derived from it
 (supported tools from `TOOLS`, tools with a quota view from `QUOTA_TOOLS`) and
 `test/widgets.test.js` checks the panel options against them.
+Collector overhead (issue #244): `node scripts/bench/antigravity.ts` measures
+`collectors/antigravity.py` on synthetic data in a throwaway home with a real
+throwaway server (hook latency apart from the detached worker, CPU time, peak
+memory, bytes read and written, requests, first import against steady state,
+bursts of hooks, slow, refusing and stuck servers, busy databases, a stubbed
+`agy`) and prints markdown tables (median and max of several runs). Linux
+only; not part of `npm test` or CI. Its header lists the budgets.
 Browser tests: `npm run test:browser` (after `npm run build`) runs
 `test/browser/*.test.js` in a real Chromium through Playwright (the
 `playwright` library under `node --test`, no other runner), against a test
@@ -1010,7 +1017,11 @@ Components never branch on live vs demo: both sources map into the same
   `PostInvocation` hook, answers `{}`) and `--hook` (`Stop`, answers
   `{"decision":"stop"}`): both start a detached `--hook-worker`, unless the
   environment says it is the quota probe
-  (`AI_ACTIVITY_ANTIGRAVITY_QUOTA_PROBE=1`), and exit 0. The worker holds
+  (`AI_ACTIVITY_ANTIGRAVITY_QUOTA_PROBE=1`), and exit 0. Both run from the
+  top of the file, before the imports the collecting needs (urllib, sqlite3,
+  ssl…: about two thirds of the start-up time), so keep everything a hook
+  needs above that line, and import nothing heavy there. The URL opener
+  is built once per process (it loads the CA certificates). The worker holds
   `antigravity-waiter.lock` until it has `antigravity.lock` (one active, one
   waiting), then waits two seconds for the metadata to land. Run without
   flags it collects in the foreground (no time limit, exit 1 on failure).

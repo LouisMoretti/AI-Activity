@@ -993,7 +993,8 @@ How each one is started:
   or databases, quota availability). With `AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1`
   it then asks `agy` for its quotas (`agy usage --json`, or `agy -p /usage`
   before agy 1.5.22). `--post-invocation` and `--hook` answer the hook
-  (`{}`, or `{"decision":"stop"}` for `Stop`) and start a detached
+  (`{}`, or `{"decision":"stop"}` for `Stop`) before the script loads its
+  collecting code (little more than an interpreter start), and start a detached
   `--hook-worker` (internal), which waits two seconds after acquiring the
   collection lock for Antigravity to write its metadata and allows one
   active worker plus one waiter. A launch failure writes stderr and the
