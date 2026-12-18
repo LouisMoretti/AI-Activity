@@ -155,7 +155,7 @@ describe("Cursor hook collector", () => {
     assert.equal(event.utc_offset_min % 15, 0);
     assert.equal(captured[0].url, "/api/ingest/cursor");
     assert.equal(captured[0].auth, "Bearer ak_fixture");
-    assert.equal(captured[0].body.collector.version, 2);
+    assert.equal(captured[0].body.collector.version, collector("cursor").version);
     assert.ok(!JSON.stringify(captured[0].body).includes("PRIVATE_"));
     assert.ok(!JSON.stringify(events()).includes("PRIVATE_"));
     assert.ok(!fs.readFileSync(database()).includes(Buffer.from("PRIVATE_")));
@@ -490,6 +490,38 @@ with sqlite3.connect(m.DATABASE) as db:
         assert.equal(captured.at(-1).body.messages[0].usage.output_tokens, 120);
       } finally { fs.rmSync(h, { recursive: true, force: true }); }
     }
+  });
+
+  test("hooks and idle workers never load the network stack; every upload shares one opener (issue #243)", async () => {
+    const h = tempHome("ai-activity-cursor-imports-");
+    const e = { ...env, HOME: h, USERPROFILE: h };
+    try {
+      const out = (code) => JSON.parse(execFileSync(PYTHON, ["-c", `
+import importlib.util,json,sys
+spec=importlib.util.spec_from_file_location("cursor",sys.argv[1])
+m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+net=("urllib.request","urllib.error","ssl","http.client","email.utils")
+loaded=lambda: [k for k in net if k in sys.modules]
+${code}`, script], { env: { ...process.env, ...e }, input: JSON.stringify(fixture), encoding: "utf8", windowsHide: true }));
+      // The hook's whole path (parse, journal, retry delay of a non-HTTP error) and a worker with nothing to send.
+      assert.deepEqual(out(`
+m.record(json.loads(sys.stdin.read()))
+with m.journal() as db:
+    m.migrate_legacy(db); m.select_target(db)
+    with db: db.execute("UPDATE targets SET revision = (SELECT value FROM metadata WHERE key = 'revision')")
+    m.drain(db)
+print(json.dumps(loaded()))`), []);
+      // A post loads them once; the opener is then reused, and Retry-After dates still parse.
+      const result = out(`
+import time
+first=m.opener(); second=m.opener()
+import urllib.error, email.utils
+err=urllib.error.HTTPError("u",429,"x",{"Retry-After": email.utils.formatdate(time.time()+120, usegmt=True)},None)
+print(json.dumps({"same": first is second, "delay": m.retry_delay(err), "plain": m.retry_delay(OSError())}))`);
+      assert.equal(result.same, true);
+      assert.ok(result.delay > 100 && result.delay <= 121, `date Retry-After parsed: ${result.delay}`);
+      assert.equal(result.plain, 60);
+    } finally { fs.rmSync(h, { recursive: true, force: true }); }
   });
 
 });

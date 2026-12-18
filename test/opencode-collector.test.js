@@ -52,7 +52,7 @@ describe("OpenCode collector (plugin from README.md)", () => {
     db.prepare("INSERT INTO session (id, parent_id, title, directory) VALUES (?, ?, 'secret title', '/secret/path')").run(id, parent);
   }
   /** One message as OpenCode 1.18 stores it: reasoning apart from output, counted in total. */
-  function message(id, sessionId, tokens, { role = "assistant", completed = true, provider = "anthropic", model = "claude-sonnet-5" } = {}) {
+  function message(id, sessionId, tokens, { role = "assistant", completed = true, provider = "anthropic", model = "claude-sonnet-5", updated = Date.now() } = {}) {
     const t = START + 1000 * seq++;
     const total = tokens && tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write;
     const data = role === "user"
@@ -62,7 +62,7 @@ describe("OpenCode collector (plugin from README.md)", () => {
           tokens: tokens ? { total, ...tokens } : undefined };
     db.prepare(`INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET time_updated = excluded.time_updated, data = excluded.data`)
-      .run(id, sessionId, t - 500, Date.now(), JSON.stringify(data));
+      .run(id, sessionId, t - 500, updated, JSON.stringify(data));
   }
   const tok = (input, output, reasoning = 0, read = 0, write = 0) => ({ input, output, reasoning, cache: { read, write } });
 
@@ -214,15 +214,70 @@ describe("OpenCode collector (plugin from README.md)", () => {
     const all = new Set(db.prepare("SELECT id FROM message WHERE json_extract(data, '$.role') = 'assistant' AND id NOT IN ('msg_empty', 'msg_errored')").all().map((r) => r.id));
     try {
       assert.deepEqual(await refresh(rec.base), all, "a new server gets the whole history");
-      // Only the last message may come again: runs start at its millisecond.
-      assert.ok((await refresh(rec.base)).size <= 1, "an unchanged target sends nothing again");
+      assert.equal((await refresh(rec.base)).size, 0, "an unchanged target sends nothing again");
       assert.deepEqual(await refresh(rec.base, "ak_other"), all, "a new key gets the whole history");
-      assert.ok((await refresh(rec.base)).size <= 1, "switching back resumes where it was");
+      assert.equal((await refresh(rec.base)).size, 0, "switching back resumes where it was");
       assert.ok(!saved().includes(key) && !saved().includes("ak_other"), "never the key");
       // Offsets from before targets belong to an unknown server: all is sent again.
       fs.writeFileSync(statePath(), JSON.stringify(state()));
       assert.deepEqual(await refresh(rec.base), all, "the old shape is dropped");
       assert.deepEqual(Object.keys(JSON.parse(saved())), ["targets"]);
+    } finally {
+      install(srv.base);
+      await rec.close();
+    }
+  });
+
+  test("runs start at the saved millisecond: its accepted messages are not sent again, a new or changed one is", async () => {
+    const rec = await recordingServer();
+    const refresh = async () => {
+      install(rec.base);
+      await idle();
+      await collectorsDone();
+      return rec.take().map((m) => `${m.message_id}:${m.usage.output_tokens}`);
+    };
+    // After everything else, so the saved millisecond is this one.
+    const at = db.prepare("SELECT MAX(time_updated) AS t FROM message").get().t + 10_000;
+    try {
+      assert.ok((await refresh()).length > 4, "a new server gets the whole history");
+      message("msg_same_1", "ses_root", tok(5, 7), { updated: at });
+      assert.deepEqual(await refresh(), ["msg_same_1:7"]);
+      assert.deepEqual(await refresh(), [], "nothing new, nothing sent");
+      message("msg_same_2", "ses_root", tok(5, 9), { updated: at });
+      assert.deepEqual(await refresh(), ["msg_same_2:9"], "another message of the same millisecond is not missed");
+      message("msg_same_1", "ses_root", tok(5, 11), { updated: at });
+      assert.deepEqual(await refresh(), ["msg_same_1:11"], "a changed message of the same millisecond is sent again");
+      assert.deepEqual(await refresh(), []);
+      // State saved by version 2 has no accepted list: its last message comes once more.
+      const file = JSON.parse(saved());
+      for (const offsets of Object.values(file.targets)) for (const k of Object.keys(offsets)) if (k.startsWith("sent ")) delete offsets[k];
+      fs.writeFileSync(statePath(), JSON.stringify(file));
+      assert.deepEqual((await refresh()).sort(), ["msg_same_1:11", "msg_same_2:9"]);
+      assert.deepEqual(await refresh(), []);
+    } finally {
+      install(srv.base);
+      await rec.close();
+    }
+  });
+
+  test("a session's root is found through any depth of subagents, and a cycle ends", async () => {
+    const rec = await recordingServer();
+    try {
+      for (let i = 0; i < 300; i++) session(`chain_${i}`, i ? `chain_${i - 1}` : null);
+      session("cycle_a", "cycle_b");
+      session("cycle_b", "cycle_a");
+      message("msg_deep", "chain_299", tok(1, 1));
+      message("msg_mid", "chain_150", tok(1, 2));
+      message("msg_cycle_a", "cycle_a", tok(1, 3));
+      message("msg_cycle_b", "cycle_b", tok(1, 4));
+      install(rec.base);
+      await idle();
+      await collectorsDone();
+      const sent = new Map(rec.take().map((m) => [m.message_id, m.session_id]));
+      assert.equal(sent.get("msg_deep"), "chain_0");
+      assert.equal(sent.get("msg_mid"), "chain_0");
+      assert.equal(sent.get("msg_cycle_a"), "cycle_a");
+      assert.equal(sent.get("msg_cycle_b"), "cycle_b");
     } finally {
       install(srv.base);
       await rec.close();

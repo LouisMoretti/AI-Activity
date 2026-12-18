@@ -871,7 +871,10 @@ What it does:
   `~/.cache/ai-activity/opencode.json`, per server and device key (a new
   one gets the whole history), and only moves forward once the
   server accepted a batch, so nothing is lost while the server is down (the
-  database is the queue). Delete that file to send everything again (safe:
+  database is the queue). A run starts at the last accepted message's
+  millisecond, so another message written in it is not missed, but the
+  ones already accepted there, unchanged, are not sent again: a run with
+  nothing new sends nothing. Delete that file to send everything again (safe:
   the server stores each message once). The script is idempotent: it can
   also run by hand or from cron.
 
@@ -961,7 +964,7 @@ Each tool has one Python script in `collectors/`. They share the same design:
 | `claude-code.py` | `~/.claude/ai-activity-claude-code.py` (Windows status wrapper: `.ps1` next to it) | the `UserPromptSubmit`, `PostToolUse`, `Stop`, `StopFailure` and `SessionEnd` hooks (tokens); the statusLine, every refresh (quotas, context) | `~/.claude/projects/**/*.jsonl` (sessions and subagents) | `offsets.json` (byte offset per transcript), `status.json` (posted/pending status and recent contexts per target) | `lock`, `waiter.lock`, `status-state.lock`, `status-<target>.lock` |
 | `codex.py` | `~/.codex/ai-activity-codex.py` | the `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd` hooks; by hand or cron | `~/.codex/sessions`, `~/.codex/archived_sessions` (`CODEX_HOME`) | `codex.json` (byte offset and parser state per rollout) | `codex.lock`, `codex-waiter.lock` |
 | `cursor.py` | `~/.cursor/hooks/ai-activity-cursor.py` (Windows: `ai-activity-cursor.ps1` next to it) | `afterAgentResponse` user hook; by hand or cron | stdin metrics, then `cursor.db` | `cursor.db` (metrics and one revision checkpoint per target; `--replay` resets the current target) | SQLite transactions, `cursor-db-init.lock`, `cursor.lock`, `cursor-waiter.lock` |
-| `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and on `session.idle`; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database) | `opencode.lock` |
+| `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and on `session.idle`; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database, and the messages accepted in that millisecond) | `opencode.lock` |
 | `antigravity.py` | `~/.gemini/ai-activity-antigravity.py` (`GEMINI_CLI_HOME`) | the `PostInvocation` and `Stop` hooks; by hand or cron | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/*.db` (`GEMINI_CLI_HOME`); quotas from `agy`, opt-in | `antigravity.json` (per database checkpoints), `antigravity-quota.json` (quota probe throttle) | `antigravity.lock`, `antigravity-waiter.lock`, `antigravity-quota.lock` |
 
 How each one is started:
@@ -977,7 +980,9 @@ How each one is started:
   and Linux hooks, which detach it with `setsid -f`). `--hook` (the macOS
   and Windows hooks and Unix systems without `setsid`) reads the payload on
   stdin, prints `{}` and starts the script again detached; it still exits 0
-  if reading or detaching fails, with one line on stderr.
+  if reading or detaching fails, with one line on stderr. Rollouts are read in
+  pieces of 8 MiB of whole lines, so memory does not grow with the length of
+  a session.
 - `cursor.py`: `--hook` allowlists stdin metrics into its local journal
   within a 5-second limit, prints `{}`, and starts itself detached; a queue
   or detach failure writes one stderr line and it still prints `{}` and

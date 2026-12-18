@@ -474,7 +474,7 @@ README's Codex Stop hook; `test/opencode-collector.test.js` runs
 `collectors/opencode.py` through its plugin on a fake OpenCode database;
 `test/antigravity-collector.test.js` runs `collectors/antigravity.py` on
 synthetic Antigravity databases; `test/cursor-collector.test.js` covers
-synthetic Cursor hooks, ingestion, retries and privacy; `test/install.test.js` runs `/install.sh`
+synthetic Cursor hooks, ingestion, retries, privacy and start-up imports; `test/install.test.js` runs `/install.sh`
 (and, on Windows, `/install.ps1`) in a temporary home, and
 `test/installed-collectors.test.js` runs each installed hook or plugin
 end to end through the install command;
@@ -486,6 +486,19 @@ meter levels and `test/cli-env.test.js` the environment the real CLI smoke
 gives the tools. Lists that must follow a source of truth are derived from it
 (supported tools from `TOOLS`, tools with a quota view from `QUOTA_TOOLS`) and
 `test/widgets.test.js` checks the panel options against them.
+Benchmarks (issue #194): `node scripts/bench/codex.ts` (Linux, Python 3; about
+ten minutes, `--quick` for a short run, `--only <scenarios>`, `--reps`,
+`--json`, `--collector <file>` to compare another copy of the script) measures
+`collectors/codex.py` in a temporary HOME and CODEX_HOME made of synthetic
+rollouts, against a throwaway real server behind a counting proxy that also
+plays slow, refusing and unresponsive servers: hook latency (README's `setsid`
+command and `--hook`) apart from the detached worker, CPU time, peak RSS,
+bytes read and written and requests, for first imports of 100 to 50,000
+responses and one 176 MiB rollout, steady state, many rollouts, failing
+servers, the time limit, concurrent hooks and a run waiting for a lock, and
+checks that every response is stored once with the generated token counts.
+It never touches the real home. Windows and macOS are not measured. Not part of
+`npm test`; its results are in the pull request that added it.
 Collector overhead (issue #244): `node scripts/bench/antigravity.ts` measures
 `collectors/antigravity.py` on synthetic data in a throwaway home with a real
 throwaway server (hook latency apart from the detached worker, CPU time, peak
@@ -504,6 +517,18 @@ part of `npm test`: they need a browser (`npx playwright install chromium`,
 `npx playwright install --with-deps chromium` on a bare Linux, as CI does;
 or set `CHROMIUM_PATH` to a local Chromium, e.g. `nix-shell -p chromium` on
 NixOS). CI runs them in the `browser` job.
+Overhead benchmark (issue #241, Linux only, not part of `npm test`):
+`node scripts/bench/claude-code.ts` runs the real Claude Code collector's
+hooks and status line against a throwaway server (through a proxy that
+counts requests and can refuse, slow down or hang) on synthetic
+`~/.claude/projects` of several sizes, with `scripts/bench/process-meter.py`
+measuring each process, detached workers included (CPU time and peak RSS
+from `wait4`, I/O counters, process overlap) and prints median (max)
+tables. Compare CPU and RSS, not wall clock: other jobs share the machine.
+`--reps`, `--sizes`, `--only` pick what runs, `--json` saves the figures,
+`COLLECTOR_SCRIPT=<file>` measures another copy (an earlier version); the
+default run takes ~15 minutes and ~1 GB of free disk (`BENCH_DIR`). Windows
+and macOS are not covered (the meter uses `/proc` and a child subreaper).
 Types: `npm run typecheck` (tsc for server, svelte-check for web). The
 server is checked by TypeScript 7 (the native compiler, installed as the
 `typescript-7` alias); `typescript` stays on 6 for `svelte-check`, which
@@ -843,7 +868,8 @@ shared/pricing.json    priority pricing file: verified rates and aliases (edit t
 shared/pricing.ts      API-equivalent value: lookup, priceGroup / explainPrice
 shared/collectors.ts   collector versions: latest and minimum per tool
 shared/litellm.ts, shared/pricing-drift.ts  LiteLLM list parsing and the weekly pricing drift comparison
-scripts/            backup, restore, pricing-drift, dev-env (.env for `npm run dev`)
+scripts/            backup, restore, pricing-drift, dev-env (.env for `npm run dev`),
+                    bench/ (collector overhead, one script per collector; §3, not in `npm test`)
 web/
   src/lib/api.ts          typed fetch client (401 → UnauthorizedError)
   src/lib/view-model.ts   what components render (DashboardVM)
@@ -919,6 +945,23 @@ Components never branch on live vs demo: both sources map into the same
   (`--worker`; `--worker --status` handed the status line's JSON), so
   Claude Code cancelling them does not kill the upload. It replaced a
   `setsid -f python3 -c` one-liner and kept its offsets file and lock.
+  Claude Code waits for that launcher, so it imports only `os`, `subprocess`
+  and `sys` before it exits (`launch_worker`, above every other import), and
+  the worker imports `urllib.request` (http, ssl, email: ~40 ms) only when
+  it posts. Budgets, from `scripts/bench/claude-code.ts` on a 3.2 GHz
+  desktop with Python 3.13 (issue #241; other machines and Windows/macOS
+  not measured): hook or status line command ≤ 100 ms median, ≤ 150 ms
+  worst, ≤ 100 CPU-ms, ≤ 25 MB (measured 65-73 ms, 16 MB); a run with
+  nothing new ≤ 0.2 CPU-s up to 500 transcript files (≤ 0.6 s at 5,000;
+  the offsets file is rewritten each time), no request, ≤ 30 MB (0.09-0.12
+  s, 20 MB); a few new messages ≤ 0.3 CPU-s and one request (0.17-0.21 s);
+  first import ≤ 0.15 CPU-s + 0.25 ms per message id + 8 ms per MB of
+  transcripts, one request per 400 ids (10,000 ids in 527 MB: 5 s, 25
+  requests; 100,000 ids: 21 s of CPU in 103 s, bound by the server); peak
+  RSS ≤ 30 MB + 4 KB per id (64 MB at 10,000 ids, 314 MB at 100,000).
+  Known over budget: a single transcript costs ~3× its size in RSS (211
+  MB: 625 MB) and a refusing server makes every hook re-read the whole
+  history (follow-ups #341 to #344).
 - Every collector keeps its progress (`offsets.json`, `codex.json`,
   `opencode.json`, `antigravity.json`; Cursor uses `cursor.db`) per target:
   JSON `{"targets": {"<fp>": {…}}}`, or Cursor's `targets` table.
@@ -968,7 +1011,8 @@ Components never branch on live vs demo: both sources map into the same
   Linux uses `setsid -f` (the installer picks `--hook` where `setsid` is
   missing) and Windows uses PowerShell's `&` with `--hook`. It reads
   the rollouts under `~/.codex/sessions` and `archived_sessions` (`CODEX_HOME`
-  replaces `~/.codex`; offsets in `~/.cache/ai-activity/codex.json`, saved
+  replaces `~/.codex`; each in pieces of 8 MiB of whole lines, so memory does
+  not follow a session's length; offsets in `~/.cache/ai-activity/codex.json`, saved
   as files are accepted (at most every 10 seconds) and when a run ends,
   even cut short by an error or the 15-minute limit; locks `codex.lock` and
   `codex-waiter.lock`). `Stop` does not fire on rate-limit
@@ -996,11 +1040,35 @@ Components never branch on live vs demo: both sources map into the same
   assistant messages changed since the last accepted `time_updated`
   (`~/.cache/ai-activity/opencode.json`, per database, saved after each
   accepted batch; lock `opencode.lock`), so the database is the queue.
+  A run starts at that very millisecond (`>=`: a message written in it
+  later is not missed); the messages already accepted in it are kept too
+  (`sent <database>` next to it: id → fingerprint of the entry sent, at
+  most 1,000), and one that is unchanged is not sent again, so a run with
+  nothing new makes no request and never loads the HTTP client (about 70 ms
+  of CPU). The query has no index to use (`message.time_updated` has none
+  and the database is never altered): every run reads the whole `message`
+  table, so its cost grows with the history (budgets below).
   The plugin (`collectors/opencode-plugin.js` →
   `~/.config/opencode/plugins/ai-activity.js`) runs it detached (with
   `python` on Windows, `python3` elsewhere) at OpenCode start and on every
   `session.idle`: one run at a time, a trigger during a run schedules one
   more after it, and a spawn error is ignored.
+  Overhead (issue #245): `node scripts/bench/opencode.ts` (Linux only; its
+  header lists what it measures) builds fake databases of OpenCode's schema
+  and compares the collector run by run with another copy (`--ab`).
+  Budgets, from measurements on a 12-thread i7-8700 with Python 3.13 and
+  SQLite 3.51 (about 1.4 times the medians; judge a change by the A/B run,
+  not by absolute figures on another machine). Plugin: a trigger costs the
+  OpenCode process under 10 ms (Bun: about 1 ms; Node with 512 MB resident:
+  about 20 ms), a trigger during a run under 0.1 ms, at most one live
+  collector per OpenCode process and two runs per burst. Collector, CPU: a
+  run with nothing new sends nothing and takes under 120 ms + 2 ms per
+  1,000 messages in the database; one with something to send under 220 ms +
+  2.5 ms per 1,000; a first import under 200 ms + 80 µs per message, with a
+  peak RSS under 40 MB + 1.5 KB per message and about 320 bytes sent per
+  message; a failed run costs about what its read costs and saves nothing,
+  and waiting runs use no CPU. Only the `message` table is read (the `part`
+  table, however large, does not matter).
 - The Cursor collector (`collectors/cursor.py`, copied to
   `~/.cursor/hooks/ai-activity-cursor.py`, run by the `afterAgentResponse`
   hook in `~/.cursor/hooks.json`; on Windows through
@@ -1011,6 +1079,24 @@ Components never branch on live vs demo: both sources map into the same
   history to the current target). Locks: `cursor-waiter.lock` and
   `cursor.lock` (one uploader, one waiter) and `cursor-db-init.lock` (schema
   setup); the checkpoint advances after each accepted batch (§5).
+  Overhead is measured by `node scripts/bench/cursor.ts` (issue #243: real
+  hooks, workers and a throwaway real server in a temp HOME; CPU time, peak
+  RSS and I/O taken inside each process, median and max of repeated runs;
+  Linux only, Windows and macOS are not measured; not part of `npm test`).
+  Budgets, set from a 3.2 GHz desktop CPU with 2x headroom, a yardstick for
+  reviews and not enforced in CI (time varies by machine): a hook at most
+  200 ms wall and 150 ms CPU and 40 MiB whatever the journal size (measured
+  95 ms, 75 ms, 22 MiB, flat from 0 to 100,000 turns); a worker with nothing
+  to upload at most 150 ms CPU (75 ms); an upload at most 0.2 ms CPU per turn
+  and 64 MiB (0.085 ms, 31 MiB at 100,000 turns); the journal about 440 bytes
+  per turn (42 MiB at 100,000, unbounded, see issue #336); 50 simultaneous hooks all
+  stored, each under 2.5 s (200 on a saturated CPU lose a few to the 5 s
+  limit: every hook starts a worker, half of a burst's CPU, issue #335). The hook and a worker with nothing to send never
+  import the network stack (`urllib.request` pulls in `ssl`, `http.client`
+  and `email`, a third of a process's start-up CPU), and a process builds
+  one opener, not one per post (a fresh one costs 37 ms of CPU and left
+  garbage that took a 100,000-turn import to 80 MiB):
+  `test/cursor-collector.test.js` checks both.
 - The Antigravity collector (`collectors/antigravity.py`, copied to
   `~/.gemini/ai-activity-antigravity.py`, or under `GEMINI_CLI_HOME`; hooks
   in `~/.gemini/config/hooks.json`) has `--post-invocation` (the
