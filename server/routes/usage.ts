@@ -5,7 +5,7 @@ import {
   LEADERBOARD_RANKS, type LeaderboardRank,
 } from "../../shared/types.ts";
 import type {
-  ActivityResponse, LeaderboardResponse, Profile, ProfilesResponse, QuotasResponse, SessionsResponse, StatsResponse,
+  ActivityResponse, LeaderboardResponse, ProfilesResponse, QuotasResponse, SessionsResponse, StatsResponse,
   SummaryResponse, HoursResponse, ProfilePage, RankResponse,
 } from "../../shared/types.ts";
 import {

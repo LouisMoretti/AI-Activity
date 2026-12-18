@@ -2,7 +2,19 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import { startServer, req, register, newDevice, event, codexResponse } from "./helpers.js";
-import { DEFAULT_ROWS } from "../shared/types.ts";
+import { DEFAULT_ROWS, PANEL_OPTIONS, QUOTA_TOOLS, TOOLS, WIDGETS } from "../shared/types.ts";
+import { QUOTA_POOLS } from "../shared/quota-pools.ts";
+
+test("panel options derive from TOOLS and QUOTA_TOOLS: no tool is missing from the layout editor", () => {
+  for (const tool of TOOLS) {
+    const views = PANEL_OPTIONS.filter((o) => o.id === tool).map((o) => o.view);
+    assert.deepEqual(views, QUOTA_TOOLS.includes(tool) ? ["quota", "activity"] : ["activity"], tool);
+  }
+  assert.deepEqual(PANEL_OPTIONS.filter((o) => WIDGETS.includes(o.id)).map((o) => o.id), [...WIDGETS]);
+  assert.equal(PANEL_OPTIONS.length, TOOLS.length + QUOTA_TOOLS.length + WIDGETS.length);
+  // Quota pools only exist for tools that have a quota view.
+  for (const tool of Object.keys(QUOTA_POOLS)) assert.ok(QUOTA_TOOLS.includes(tool), tool);
+});
 
 test("profile rows carry tools, views and ratios; only the owner can edit them", async () => {
   const srv = await startServer();

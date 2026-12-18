@@ -3,7 +3,7 @@
 // Time-relative text (countdowns, "x ago") is derived in components from
 // timestamps here plus the shared clock.
 import type { QUOTA_POOLS, QuotaWindowType } from "../../../shared/quota-pools.ts";
-import { TOOLS, type ApiValue, type HourBucket, type Session, type Tool } from "../../../shared/types.ts";
+import { TOOLS, type ApiValue, type QuotaTool, type HourBucket, type Session, type Tool } from "../../../shared/types.ts";
 import type { DayPoint } from "./series.ts";
 
 export type ToolKey = Tool;
@@ -63,7 +63,7 @@ export interface QuotaPoolVM {
 }
 
 export interface QuotaToolVM {
-  tool: "claude-code" | "codex" | "antigravity";
+  tool: QuotaTool;
   updatedAt: number | null; // latest snapshot time
   pools: QuotaPoolVM[];
 }

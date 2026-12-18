@@ -256,7 +256,7 @@ export function createSiteAnalytics(db: DB, client: ClientInfo) {
     limited: dailyDistinct(db, "SELECT client_hash AS v FROM site_analytics_rate_limited_clients WHERE day = ?", MAX_CLIENTS_PER_DAY),
   };
 
-  const write = db.transaction((today: string, prune: boolean) => {
+  const write = db.transaction((prune: boolean) => {
     const view = db.prepare(`INSERT INTO site_analytics_pageviews(day, page, source, views) VALUES (?, ?, ?, ?)
       ON CONFLICT(day, page, source) DO UPDATE SET views = views + excluded.views`);
     for (const [k, n] of queue.counts.pageviews) view.run(...k.split("\0"), n);
@@ -295,7 +295,7 @@ export function createSiteAnalytics(db: DB, client: ClientInfo) {
     const today = day();
     if (queue.empty() && prunedDay === today) return;
     try {
-      write(today, prunedDay !== today);
+      write(prunedDay !== today);
       // Only once committed: a failed write keeps its counts for the next flush.
       queue.clear();
       prunedDay = today;

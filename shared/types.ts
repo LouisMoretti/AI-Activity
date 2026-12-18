@@ -15,13 +15,14 @@ export type Widget = (typeof WIDGETS)[number];
 export type PanelId = Tool | Widget;
 export type PanelView = "quota" | "activity";
 export interface ProfilePanel { id: PanelId; view?: PanelView }
-/** Each quota-capable tool can appear in both modes at once. */
+/** Tools with quota windows: their card has a quota view as well as an activity (details) one. */
+export const QUOTA_TOOLS = ["claude-code", "codex", "antigravity"] as const satisfies readonly Tool[];
+export type QuotaTool = (typeof QUOTA_TOOLS)[number];
+/** Every panel an owner can place, in display order: each tool, then the widgets. */
 export const PANEL_OPTIONS: { id: PanelId; view?: PanelView }[] = [
-  { id: "claude-code", view: "quota" }, { id: "claude-code", view: "activity" },
-  { id: "codex", view: "quota" }, { id: "codex", view: "activity" },
-  { id: "cursor", view: "activity" },
-  { id: "antigravity", view: "quota" }, { id: "antigravity", view: "activity" },
-  { id: "opencode", view: "activity" },
+  ...TOOLS.flatMap((id): { id: PanelId; view: PanelView }[] => (QUOTA_TOOLS as readonly Tool[]).includes(id)
+    ? [{ id, view: "quota" }, { id, view: "activity" }]
+    : [{ id, view: "activity" }]),
   ...WIDGETS.map((id) => ({ id })),
 ];
 /**
@@ -235,7 +236,7 @@ export interface AuthStatus {
   /** The signed-in account; null when signed out. */
   user: Account | null;
   /**
-   * No account exists yet: the first one needs the setup code (or the CLI).
+   * No account exists yet: the first one needs the setup code.
    * False when ALLOWED_GITHUB_LOGINS limits sign-in: the first of them to
    * sign in needs no code.
    */

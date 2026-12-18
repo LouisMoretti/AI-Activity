@@ -475,7 +475,17 @@ README's Codex Stop hook; `test/opencode-collector.test.js` runs
 `test/antigravity-collector.test.js` runs `collectors/antigravity.py` on
 synthetic Antigravity databases; `test/cursor-collector.test.js` covers
 synthetic Cursor hooks, ingestion, retries and privacy; `test/install.test.js` runs `/install.sh`
-(and, on Windows, `/install.ps1`) in a temporary home.
+(and, on Windows, `/install.ps1`) in a temporary home, and
+`test/installed-collectors.test.js` runs each installed hook or plugin
+end to end through the install command;
+`test/analytics.test.js` and `test/visitor.test.js` cover site analytics (the
+server's counts, the browser's visitor id); `test/preview-seed.test.js` the
+preview-only sample data; `test/pricing-drift.test.js` the pricing drift check;
+`test/setup-prompt.test.js` the AI setup prompt, `test/meter.test.js` the quota
+meter levels and `test/cli-env.test.js` the environment the real CLI smoke
+gives the tools. Lists that must follow a source of truth are derived from it
+(supported tools from `TOOLS`, tools with a quota view from `QUOTA_TOOLS`) and
+`test/widgets.test.js` checks the panel options against them.
 Browser tests: `npm run test:browser` (after `npm run build`) runs
 `test/browser/*.test.js` in a real Chromium through Playwright (the
 `playwright` library under `node --test`, no other runner), against a test
@@ -815,14 +825,18 @@ server/
   lib/litellm.ts      LiteLLM price list: fallback pricing catalog, cached next to the DB
   lib/headers.ts      security headers on every response (HSTS over HTTPS only, CSP on HTML)
   lib/http.ts
+  lib/preview-seed.ts  pull request previews only: validated settings and generator of fictional activity
   routes/           auth, ingest, usage (public profiles + leaderboard),
                     friends (signed-in GitHub follows), devices,
-                    account (profile + admin users)
+                    account (own layout, deletion; admin users, overview,
+                    pricing, settings, preview seed), analytics (site analytics)
 shared/types.ts     API response types shared with the web client, TOOLS
 shared/quota-pools.ts  quota window lengths, quota pools per tool (QUOTA_POOLS)
 shared/pricing.json    priority pricing file: verified rates and aliases (edit this one)
 shared/pricing.ts      API-equivalent value: lookup, priceGroup / explainPrice
 shared/collectors.ts   collector versions: latest and minimum per tool
+shared/litellm.ts, shared/pricing-drift.ts  LiteLLM list parsing and the weekly pricing drift comparison
+scripts/            backup, restore, pricing-drift, dev-env (.env for `npm run dev`)
 web/
   src/lib/api.ts          typed fetch client (401 → UnauthorizedError)
   src/lib/view-model.ts   what components render (DashboardVM)
@@ -1586,7 +1600,7 @@ Viewer (cookie session after a GitHub sign-in; every viewer API answers
 `401` without one, including before the first account exists):
 
 - `GET /api/auth/status` → `{authenticated, user, setup_required, signup_open, github_sign_in}`
-  (`user` is `{id, username, display_name, avatar_url, is_admin}` or null;
+  (plus `preview: true` on a pull request preview; `user` is `{id, username, display_name, avatar_url, is_admin}` or null;
   `setup_required` while no account exists, unless `ALLOWED_GITHUB_LOGINS`
   is set; `github_sign_in`: sign-in is
   set up, else nobody can sign in), `POST /api/auth/logout`
@@ -1716,6 +1730,8 @@ Viewer (cookie session after a GitHub sign-in; every viewer API answers
   `GET /api/admin/settings` → `{signup_open}`, `POST /api/admin/settings
   {signup_open}` opens or closes account creation (stored in `settings`;
   open by default). Closing it never affects existing accounts.
+  `GET` / `POST /api/admin/preview-seed` read and run the preview's sample
+  data generator (§2, Pull request previews); `404` outside a preview.
 - Rate limits (`LIMITS` in `server/lib/rate-limit.ts`, token buckets in
   memory: they reset when the server restarts). Over one → `429` with
   `Retry-After`:
