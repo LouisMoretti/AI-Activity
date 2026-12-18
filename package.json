@@ -1,7 +1,7 @@
 {
   "name": "ai-activity",
   "version": "0.1.0",
-  "description": "Personal multi-user dashboard for real AI tool usage data (Claude Code first). Demo values are never presented as real measurements.",
+  "description": "Public, multi-account dashboard for real measured AI coding tool usage across Claude Code, Codex, Cursor, OpenCode and Antigravity. Demo values are never presented as real measurements.",
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env server/index.ts",
