@@ -836,7 +836,8 @@ shared/pricing.json    priority pricing file: verified rates and aliases (edit t
 shared/pricing.ts      API-equivalent value: lookup, priceGroup / explainPrice
 shared/collectors.ts   collector versions: latest and minimum per tool
 shared/litellm.ts, shared/pricing-drift.ts  LiteLLM list parsing and the weekly pricing drift comparison
-scripts/            backup, restore, pricing-drift, dev-env (.env for `npm run dev`)
+scripts/            backup, restore, pricing-drift, dev-env (.env for `npm run dev`),
+                    bench/opencode.ts (OpenCode collector overhead, §3)
 web/
   src/lib/api.ts          typed fetch client (401 → UnauthorizedError)
   src/lib/view-model.ts   what components render (DashboardVM)
@@ -989,11 +990,35 @@ Components never branch on live vs demo: both sources map into the same
   assistant messages changed since the last accepted `time_updated`
   (`~/.cache/ai-activity/opencode.json`, per database, saved after each
   accepted batch; lock `opencode.lock`), so the database is the queue.
+  A run starts at that very millisecond (`>=`: a message written in it
+  later is not missed); the messages already accepted in it are kept too
+  (`sent <database>` next to it: id → fingerprint of the entry sent, at
+  most 1,000), and one that is unchanged is not sent again, so a run with
+  nothing new makes no request and never loads the HTTP client (about 70 ms
+  of CPU). The query has no index to use (`message.time_updated` has none
+  and the database is never altered): every run reads the whole `message`
+  table, so its cost grows with the history (budgets below).
   The plugin (`collectors/opencode-plugin.js` →
   `~/.config/opencode/plugins/ai-activity.js`) runs it detached (with
   `python` on Windows, `python3` elsewhere) at OpenCode start and on every
   `session.idle`: one run at a time, a trigger during a run schedules one
   more after it, and a spawn error is ignored.
+  Overhead (issue #245): `node scripts/bench/opencode.ts` (Linux only; its
+  header lists what it measures) builds fake databases of OpenCode's schema
+  and compares the collector run by run with another copy (`--ab`).
+  Budgets, from measurements on a 12-thread i7-8700 with Python 3.13 and
+  SQLite 3.51 (about 1.4 times the medians; judge a change by the A/B run,
+  not by absolute figures on another machine). Plugin: a trigger costs the
+  OpenCode process under 10 ms (Bun: about 1 ms; Node with 512 MB resident:
+  about 20 ms), a trigger during a run under 0.1 ms, at most one live
+  collector per OpenCode process and two runs per burst. Collector, CPU: a
+  run with nothing new sends nothing and takes under 120 ms + 2 ms per
+  1,000 messages in the database; one with something to send under 220 ms +
+  2.5 ms per 1,000; a first import under 200 ms + 80 µs per message, with a
+  peak RSS under 40 MB + 1.5 KB per message and about 320 bytes sent per
+  message; a failed run costs about what its read costs and saves nothing,
+  and waiting runs use no CPU. Only the `message` table is read (the `part`
+  table, however large, does not matter).
 - The Cursor collector (`collectors/cursor.py`, copied to
   `~/.cursor/hooks/ai-activity-cursor.py`, run by the `afterAgentResponse`
   hook in `~/.cursor/hooks.json`; on Windows through
