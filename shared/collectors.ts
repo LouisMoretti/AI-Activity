@@ -9,11 +9,11 @@ import type { Tool } from "./types.ts";
  * A post without it counts as version 0 (collectors from before versions).
  */
 export const COLLECTOR_VERSIONS: Record<Tool, number> = {
-  "claude-code": 4,
+  "claude-code": 5,
   codex: 4,
-  cursor: 2,
+  cursor: 3,
   antigravity: 5,
-  opencode: 2,
+  opencode: 3,
 };
 
 /**

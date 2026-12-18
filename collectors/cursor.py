@@ -10,7 +10,6 @@ A stable conversation + generation pair counts once, including stop replays.
 import _thread
 import contextlib
 import datetime
-import email.utils
 import errno
 import hashlib
 import json
@@ -23,9 +22,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 
 if os.name == "nt":
     import msvcrt
@@ -33,7 +30,7 @@ else:
     import fcntl
 
 # Bump with shared/collectors.ts on every change to this file.
-VERSION = 2
+VERSION = 3
 COLLECTOR = {"name": "cursor", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>").strip().rstrip("/")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>").strip()
@@ -47,17 +44,38 @@ KEPT_TARGETS = 8
 BUSY = (errno.EACCES, errno.EAGAIN, errno.EDEADLK)
 ID = re.compile(r"[A-Za-z0-9_-]{1,200}\Z")
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    # Never redirect a device bearer key to a different destination.
-    def redirect_request(self, *args, **kwargs):
-        return None
+_opener = None
+
+def opener():
+    """One opener per process: a new one for every post left cyclic garbage
+    (connection buffers) that the collector only freed late, so a 100,000-turn
+    import peaked at 80 MiB instead of 25 (issue #243)."""
+    global _opener
+    if _opener is None:
+        # Imported here, not at the top: a hook and a worker with nothing to
+        # upload never reach the network, and these modules (urllib.request
+        # pulls in ssl, http.client and email) were about a third of every
+        # process's start-up CPU.
+        import urllib.request
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            # Never redirect a device bearer key to a different destination.
+            def redirect_request(self, *args, **kwargs):
+                return None
+
+        _opener = urllib.request.build_opener(NoRedirect)
+    return _opener
 
 def post(body):
+    # Also makes `urllib.error` visible to drain()'s except clause, which only
+    # runs after a post.
+    import urllib.error
+    import urllib.request
     req = urllib.request.Request(
         SERVER.strip().rstrip("/") + "/api/ingest/cursor", data=wire(body),
         headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
     try:
-        with urllib.request.build_opener(NoRedirect).open(req, timeout=60) as response:
+        with opener().open(req, timeout=60) as response:
             raw = response.read(1 << 16)
     except urllib.error.HTTPError as error:
         if error.code == 426:  # too old for this server: nothing is accepted until updated
@@ -427,6 +445,7 @@ def select_target(db):
 
 
 def retry_delay(error):
+    import urllib.error
     value = error.headers.get("Retry-After", "60") if isinstance(error, urllib.error.HTTPError) else "60"
     try:
         delay = float(value)
@@ -434,6 +453,7 @@ def retry_delay(error):
             raise ValueError()
     except (TypeError, ValueError):
         try:
+            import email.utils
             delay = email.utils.parsedate_to_datetime(value).timestamp() - time.time()
         except (TypeError, ValueError, OverflowError):
             delay = 60
