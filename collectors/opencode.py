@@ -12,11 +12,15 @@ are never read.
 Subagent sessions are sent as their root session, so a conversation with
 subagents counts once (like Claude Code's subagents).
 
-How far the database was sent is kept in ~/.cache/ai-activity/opencode.json,
-per server and device key (a new one gets the whole history), and only moves
-forward once the server accepted a batch, so nothing is lost while the
-server is down: the next run sends the backlog with its original times. Delete that file to send everything again (the server stores each
-message once).
+How far each database was sent is kept in ~/.cache/ai-activity/opencode.json,
+per server and device key (a new one gets the whole history), as the
+`time_updated` of the last message of the last batch the server accepted. It
+is saved after every accepted batch, never before, so nothing is lost while
+the server is down: the next run sends the backlog with its original times.
+Messages already accepted in that last millisecond are remembered too (id and
+a fingerprint of what was sent), so a run with nothing new sends nothing and
+does not even load the HTTP client. Delete that file to send everything again
+(the server stores each message once).
 """
 import _thread
 import contextlib
@@ -30,8 +34,6 @@ import sys
 import threading
 import time
 import urllib.parse
-import urllib.error
-import urllib.request
 
 if os.name == "nt":
     import msvcrt
@@ -40,7 +42,7 @@ else:
 
 # Bump on every change to this file or to opencode-plugin.js, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 2
+VERSION = 3
 COLLECTOR = {"name": "opencode", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
@@ -51,6 +53,8 @@ DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
 DB = os.environ.get("OPENCODE_DB") or os.path.join(DATA, "opencode", "opencode.db")
 CACHE = os.path.join(HOME, ".cache", "ai-activity")
 BATCH = 400
+SENT = "sent "  # offsets key prefix: the messages accepted in the offset's own millisecond
+SENT_KEPT = 1000  # more than that in one millisecond: none kept, they are sent again
 
 # Numeric fields only: the message's text lives in other tables, never read.
 QUERY = """
@@ -71,6 +75,11 @@ def utc_offset(ts):
     return time.localtime(ts).tm_gmtoff // 60
 
 
+def fingerprint(entry):
+    """What was sent for a message, short: the same entry again has the same one."""
+    return hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def num(v):
     return v if isinstance(v, (int, float)) and v > 0 else 0
 
@@ -78,12 +87,21 @@ def num(v):
 def roots(db):
     """Each session's root: a subagent's session points to its parent's."""
     parent = dict(db.execute("SELECT id, parent_id FROM session"))
+    known = {}  # session -> root, for walks that ended at a real root (not on a cycle)
 
     def root(s):
-        seen = set()
-        while parent.get(s) and s not in seen:
+        start, path, seen = s, [], set()
+        while s not in known and parent.get(s) and s not in seen:
             seen.add(s)
+            path.append(s)
             s = parent[s]
+        if s in known:
+            s = known[s]
+        elif s in seen:
+            return s  # a cycle (OpenCode never writes one): the same answer as before, not remembered
+        for node in path:
+            known[node] = s
+        known[start] = s
         return s
     return root
 
@@ -118,18 +136,34 @@ def read(since):
         db.close()
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    # Never redirect a device bearer key to a different destination.
-    def redirect_request(self, *args, **kwargs):
-        return None
+_opener = []
+
+
+def opener():
+    """The one opener of this run. Building it loads the system's CA bundle
+    (about 35 ms of CPU, once per opener, even for plain http), so a run makes
+    it once, not once per batch. Imported here: a run with nothing to send
+    never pays for http.client and ssl (about 70 ms of CPU more)."""
+    if not _opener:
+        import urllib.request
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            # Never redirect a device bearer key to a different destination.
+            def redirect_request(self, *args, **kwargs):
+                return None
+        _opener.append(urllib.request.build_opener(NoRedirect))
+    return _opener[0]
 
 
 def post(body):
+    import urllib.error
+    import urllib.request
+
     req = urllib.request.Request(
         SERVER.rstrip("/") + "/api/ingest/opencode", data=json.dumps(dict(body, collector=COLLECTOR)).encode(),
         headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
     try:
-        raw = urllib.request.build_opener(NoRedirect).open(req, timeout=60).read()
+        raw = opener().open(req, timeout=60).read()
     except urllib.error.HTTPError as error:
         if error.code == 426:  # too old for this server: nothing is accepted until updated
             report_update(answer_of(error.read(1 << 16)))
@@ -294,11 +328,21 @@ def main():
         # again rather than missed (the server stores it once). A message still
         # being written is sent again with its final counts once it changes.
         since = state.get(DB, 0)
-        rows = read(since)
+        # What was accepted in that millisecond (message id -> fingerprint of the
+        # entry sent): the same message, unchanged, is not sent a second time.
+        # Without it (older state, or more than SENT_KEPT of them) it is.
+        done = state.get(SENT + DB)
+        done = done if isinstance(done, dict) else {}
+        rows = [(updated, entry) for updated, entry in read(since)
+                if not (updated == since and done.get(entry["message_id"]) == fingerprint(entry))]
         for i in range(0, len(rows), BATCH):
             chunk = rows[i:i + BATCH]
             post({"messages": [e for _, e in chunk]})
-            state[DB] = chunk[-1][0]
+            if chunk[-1][0] != since:
+                since, done = chunk[-1][0], {}
+            done.update((e["message_id"], fingerprint(e)) for u, e in chunk if u == since)
+            state[DB] = since
+            state[SENT + DB] = done if len(done) <= SENT_KEPT else {}
             save(path, stored)
     finally:
         unlock(held)

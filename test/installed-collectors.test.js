@@ -324,10 +324,10 @@ test("installed OpenCode plugin uploads its SQLite message once", async () => {
     assert.equal((await f.sessions())[0].model, "openai/gpt-test");
     await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses_installed" } } });
     assert.ok(await processesGone(f.home));
-    // OpenCode intentionally reads again from the accepted row's exact
-    // millisecond so another message with that timestamp cannot be missed.
-    assert.equal(f.wire.captured.length, 3);
-    assert.equal(f.wire.captured[2].messages[0].message_id, "msg_installed");
+    // The run reads from the accepted row's exact millisecond (another message
+    // with that timestamp must not be missed), but the accepted message itself,
+    // unchanged, is not sent again: nothing goes out.
+    assert.equal(f.wire.captured.length, 2);
     assert.equal((await f.summary()).tokens, 19);
   } finally { await f.close(); }
 });

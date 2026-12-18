@@ -13,7 +13,7 @@ export const COLLECTOR_VERSIONS: Record<Tool, number> = {
   codex: 3,
   cursor: 2,
   antigravity: 5,
-  opencode: 2,
+  opencode: 3,
 };
 
 /**
