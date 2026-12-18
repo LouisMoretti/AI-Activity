@@ -915,12 +915,14 @@ Components never branch on live vs demo: both sources map into the same
   also holds `"fields": FIELDS`: bump `FIELDS` when messages carry new
   fields, and progress saved before is dropped (one full resend), so the
   server fills the new fields in on rows it has (§5).
-- README.md ends with "How the collector scripts work": what the five
-  scripts share and, per script, where it is copied, what runs it, what it
-  reads, its progress and lock files, and its flags. Keep it in step.
+- README.md's "How the collector scripts work" (just before "Collector CI")
+  says what the five scripts share and, per script, where it is copied,
+  what runs it, what it reads, its progress and lock files, and its flags.
+  Keep it in step with this section and §5.
 - The collectors run on Windows too: locks are `msvcrt.locking` on the
   lock file's first byte there (`fcntl.flock` elsewhere), the 15-minute
-  limit a timer instead of `SIGALRM`, and detached runs leave the console,
+  limit (every collector but Antigravity, which has none) a timer instead
+  of `SIGALRM`, and detached runs leave the console,
   the process group and, when allowed, the parent job. Hook commands on
    Windows are `& python "<script>" --hook` for Codex in PowerShell
    (`&` is required before a quoted executable path), quoteless 8.3 short
@@ -928,7 +930,11 @@ Components never branch on live vs demo: both sources map into the same
    hook runner splits the command naively on spaces and keeps the quotes,
     so a quoted path never resolves). Claude Code hooks use direct
     `command`/`args` on Windows, independent of PowerShell, cmd or Git Bash;
-    its statusLine explicitly runs a `.ps1` wrapper with PowerShell.
+    its statusLine and Cursor's hook explicitly run a `.ps1` wrapper
+    (`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+    -File "<wrapper>"`) that calls the installing interpreter. The
+    installer writes the installing interpreter's absolute path in
+    every Windows command; the README's manual ones name `python`.
     Claude's `status.json` retains pending observations per target/session
     and the last context for 100 sessions. A short `status-state.lock`
     protects it; `status-<target>.lock` serializes each target's uploads.
@@ -938,9 +944,13 @@ Components never branch on live vs demo: both sources map into the same
   `~/.codex/ai-activity-codex.py`, run detached by `UserPromptSubmit`,
   `PostToolUse`, `Stop` and `SessionEnd` hooks in `~/.codex/hooks.json`) works the same way on
   macOS through `--hook` even if a third-party `setsid` is installed, while
-  Linux uses `setsid -f` and Windows uses PowerShell's `&` with `--hook`. It reads
-  the rollouts under `~/.codex/sessions` and `archived_sessions` (offsets in
-  `~/.cache/ai-activity/codex.json`). `Stop` does not fire on rate-limit
+  Linux uses `setsid -f` (the installer picks `--hook` where `setsid` is
+  missing) and Windows uses PowerShell's `&` with `--hook`. It reads
+  the rollouts under `~/.codex/sessions` and `archived_sessions` (`CODEX_HOME`
+  replaces `~/.codex`; offsets in `~/.cache/ai-activity/codex.json`, saved
+  as files are accepted (at most every 10 seconds) and when a run ends,
+  even cut short by an error or the 15-minute limit; locks `codex.lock` and
+  `codex-waiter.lock`). `Stop` does not fire on rate-limit
   stops (upstream Codex bug), so `UserPromptSubmit` is the backstop that
   posts the exhausted quota's final snapshot on the next prompt. `SessionEnd`
   flushes remaining rollout lines when the main session closes (possibly
@@ -951,20 +961,49 @@ Components never branch on live vs demo: both sources map into the same
   active one (`codex-waiter.lock`) and any other exits at once. Every Codex front end writes those
   files (CLI, `codex exec`, IDE extension, desktop app), so desktop tasks
   are counted without subscribing to its App Server: a separate App Server
-  only streams the threads it runs itself. On Windows the hooks run
-  `codex.py --hook`, which answers `{}` and starts itself detached. Codex runs a new user hook only
+  only streams the threads it runs itself. `codex.py --hook` (macOS,
+  Windows, no `setsid`) answers `{}` and starts itself detached, and exits 0
+  even when that fails. Codex runs a new user hook only
   after it was trusted once (`/hooks`); until then the script can run by
   hand or from cron (idempotent).
 - The OpenCode collector (`collectors/opencode.py`, copied to
-  `~/.config/opencode/ai-activity-opencode.py`) reads OpenCode's SQLite
-  database read-only (`~/.local/share/opencode/opencode.db`), selecting
+  `~/.config/opencode/ai-activity-opencode.py`; `$XDG_CONFIG_HOME/opencode`
+  when set, which the installer honors) reads OpenCode's SQLite
+  database read-only (`~/.local/share/opencode/opencode.db`, or under
+  `XDG_DATA_HOME`, or `OPENCODE_DB`), selecting
   numeric fields only (never the `part` table, titles or paths). It sends
   assistant messages changed since the last accepted `time_updated`
-  (`~/.cache/ai-activity/opencode.json`), so the database is the queue.
+  (`~/.cache/ai-activity/opencode.json`, per database, saved after each
+  accepted batch; lock `opencode.lock`), so the database is the queue.
   The plugin (`collectors/opencode-plugin.js` →
   `~/.config/opencode/plugins/ai-activity.js`) runs it detached (with
   `python` on Windows, `python3` elsewhere) at OpenCode start and on every
-  `session.idle`, one run at a time.
+  `session.idle`: one run at a time, a trigger during a run schedules one
+  more after it, and a spawn error is ignored.
+- The Cursor collector (`collectors/cursor.py`, copied to
+  `~/.cursor/hooks/ai-activity-cursor.py`, run by the `afterAgentResponse`
+  hook in `~/.cursor/hooks.json`; on Windows through
+  `ai-activity-cursor.ps1`) has `--hook` (records the metrics in
+  `~/.cache/ai-activity/cursor.db` within 5 seconds, prints `{}`, starts
+  itself detached, always exits 0) and, without it, the foreground uploader
+  (15-minute limit, exit 1 on failure; `--replay` resends the retained
+  history to the current target). Locks: `cursor-waiter.lock` and
+  `cursor.lock` (one uploader, one waiter) and `cursor-db-init.lock` (schema
+  setup); the checkpoint advances after each accepted batch (§5).
+- The Antigravity collector (`collectors/antigravity.py`, copied to
+  `~/.gemini/ai-activity-antigravity.py`, or under `GEMINI_CLI_HOME`; hooks
+  in `~/.gemini/config/hooks.json`) has `--post-invocation` (the
+  `PostInvocation` hook, answers `{}`) and `--hook` (`Stop`, answers
+  `{"decision":"stop"}`): both start a detached `--hook-worker`, unless the
+  environment says it is the quota probe
+  (`AI_ACTIVITY_ANTIGRAVITY_QUOTA_PROBE=1`), and exit 0. The worker holds
+  `antigravity-waiter.lock` until it has `antigravity.lock` (one active, one
+  waiting), then waits two seconds for the metadata to land. Run without
+  flags it collects in the foreground (no time limit, exit 1 on failure).
+  Checkpoints are `~/.cache/ai-activity/antigravity.json` (per target and
+  conversation database, saved when a pass ends, even a failed one); the
+  opt-in quota probe has `antigravity-quota.json` and
+  `antigravity-quota.lock` (§5).
 - One-command install: `GET /install.sh` and `GET /install.ps1` (no
   session) are `collectors/install.py` with the five collectors and the
   OpenCode plugin embedded (`server/lib/installer.ts`, built at start; the
@@ -976,13 +1015,18 @@ Components never branch on live vs demo: both sources map into the same
   the key is never in a URL and ends up only in the installed collectors
   (mode 600). It installs the tools found (or `AI_ACTIVITY_TOOLS`), copies
   each collector where the README puts it, writes the README's Linux/macOS
-  commands (on Windows, the installing interpreter's absolute path), merges
+  commands (`~` when the file is at the README's path, else absolute; on
+  Windows, the installing interpreter's absolute path; `CODEX_HOME`,
+  `GEMINI_CLI_HOME` and `XDG_CONFIG_HOME` move Codex's, Antigravity's and
+  OpenCode's folders), merges
   into `settings.json` / `hooks.json` without touching other entries or
   another statusLine (unless `AI_ACTIVITY_FORCE=1`; Claude Code's hooks
   are installed either way, so only its quotas go missing), writes only what
   changed (through symlinks, to their target), reads every config before
-  writing anything (an invalid one changes nothing), checks the key first
-  (a redirect is fatal: the collectors' POSTs never follow one) and refuses root unless
+  writing anything (an invalid one changes nothing), checks the server and
+  key first (a redirect or a 401 is fatal: the collectors' POSTs never
+  follow a redirect; an unreachable server or another HTTP error only
+  warns) and refuses root unless
   `AI_ACTIVITY_ALLOW_ROOT=1` (`test/install.test.js`, on Linux and
   Windows). Settings → Devices copies both commands per device; the owner's
   profile links there in a one-line box under the tools.

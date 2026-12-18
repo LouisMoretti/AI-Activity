@@ -143,14 +143,16 @@ never in a URL, and ends up only in the installed collectors (files readable by 
 Linux/macOS). Both scripts need Python 3 (`python3`; on Windows `python`
 or the `py` launcher) and install the collectors of the tools they find
 (`claude` / `codex` / `cursor` / `agy` / `opencode` on the `PATH`, or their config
-folders), as the sections below describe:
+folders; `~/.gemini` alone does not count for Antigravity, it is also the
+Gemini CLI's), as the sections below describe:
 
 - Claude Code: `~/.claude/ai-activity-claude-code.py`, its five hooks
   (tokens) and the `statusLine` (quotas) in `~/.claude/settings.json`, next
-  to your other hooks. Another status line already set is left alone: the
-  tokens are still sent, the quotas are not (`AI_ACTIVITY_FORCE=1` replaces
-  it: Claude Code runs only one). Restart Claude Code.
-- Codex: `~/.codex/ai-activity-codex.py` and its three hooks in
+  to your other hooks. A `statusLine` entry that is an object and does not
+  name `ai-activity` is left alone: the tokens are still sent, the quotas
+  are not (`AI_ACTIVITY_FORCE=1` replaces it: Claude Code runs only one).
+  Restart Claude Code.
+- Codex: `~/.codex/ai-activity-codex.py` and its four hooks in
   `~/.codex/hooks.json`, next to your other hooks. Review them once with
   `/hooks`.
 - Cursor: `~/.cursor/hooks/ai-activity-cursor.py` and `afterAgentResponse`
@@ -158,13 +160,27 @@ folders), as the sections below describe:
   Only new Agent turns reporting tokens are collected.
 - Antigravity: `~/.gemini/ai-activity-antigravity.py` and the named
   `ai-activity` hook in `~/.gemini/config/hooks.json`. Restart it and check
-  the hook is enabled. Quotas stay off (`AI_ACTIVITY_ANTIGRAVITY_QUOTAS`).
-- OpenCode: the collector and plugin in `~/.config/opencode`. Restart it.
+  the hook is enabled. Quotas stay off unless
+  `AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1` is set in its environment.
+- OpenCode: the collector and plugin in OpenCode's config folder
+  (`~/.config/opencode`, or `$XDG_CONFIG_HOME/opencode`). Restart it.
 
-On Linux/macOS the commands are the ones below (`python3 ~/…`; on macOS,
-which has no `setsid`, Codex runs the script with `--hook`). On Windows they
-name the absolute path of the Python that ran the installer, so the tools
-find it whatever their `PATH` (OpenCode's plugin still runs `python`).
+On Linux/macOS the commands are the ones below (`python3 ~/…`, or the
+installing interpreter's absolute path when `python3` is not on `PATH`).
+Codex uses `--hook` on macOS and on any Unix system without `setsid`. On
+Windows they use the absolute path of the Python that ran the installer, so
+the tools find it whatever their `PATH`: Claude Code's hooks use direct
+`command`/`args`, its status line and Cursor's hook run PowerShell `.ps1`
+wrappers invoked as
+`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "<wrapper>"`,
+Antigravity uses quoteless 8.3 short paths, and OpenCode's plugin still runs
+`python`.
+
+`CODEX_HOME`, `GEMINI_CLI_HOME` and `XDG_CONFIG_HOME`, when set, replace
+`~/.codex`, `~/.gemini` and `~/.config` for Codex, Antigravity and
+OpenCode in the installer (an installed command then names the script's
+absolute path instead of `~`); the Codex and Antigravity collectors read
+their data from those two folders too.
 
 Other entries of those files are kept, and a file that is a symlink (a
 dotfiles repo) stays one: its target is updated. If one of them is not
@@ -172,10 +188,12 @@ valid JSON, nothing is installed until it is fixed.
 `AI_ACTIVITY_TOOLS=claude-code,codex`
 (`$env:AI_ACTIVITY_TOOLS=…` on Windows) picks the tools instead. Running it
 again only updates what changed (a new key or server URL, a newer
-collector), never duplicates a hook. It checks that the server takes the
-key first, refuses a `<server>` that redirects (use the address it
-redirects to, e.g. `https://`: the collectors do not follow redirects), and
-refuses to run as root unless `AI_ACTIVITY_ALLOW_ROOT=1`.
+collector), never duplicates a hook. It checks the server's health and that
+it accepts the key first: a `<server>` that redirects is refused (use the
+address it redirects to, e.g. `https://`: the collectors do not follow
+redirects), as is an unknown or revoked key; an unreachable server or other
+HTTP error only warns. It refuses to run as root unless
+`AI_ACTIVITY_ALLOW_ROOT=1`.
 
 ## Send Claude Code usage from a device
 
@@ -231,7 +249,8 @@ so they work when Claude is started from PowerShell or cmd, with or without
 Git Bash. An absolute `command` path must have no extra shell quotes. The
 Windows installer also creates `ai-activity-claude-code.ps1` for the status
 line, calling the installing Python interpreter with PowerShell's `&` operator.
-It invokes that wrapper explicitly with `powershell.exe -NoProfile -File`,
+It invokes that wrapper explicitly with
+`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "<wrapper>"`,
 so spaced interpreter paths work from either shell too.
 
 **The hooks send the tokens, the status line the quotas.** Claude Code
@@ -298,11 +317,12 @@ counts on that local day for every visitor: it never moves afterwards,
 even if you travel. "Today" and the streak end on the day it is at the
 offset of your latest entry. Entries sent before collectors had offsets
 count as UTC days; delete `~/.cache/ai-activity/offsets.json` (and
-`codex.json`, `opencode.json`) once to resend the history with offsets: nothing is counted
-twice, the server only adds the missing offsets.
+`codex.json`, `opencode.json`, `antigravity.json`) once, or run Cursor with
+`--replay`, to resend the history with offsets: nothing is counted twice,
+the server only adds the missing offsets.
 
 The tool is part of the URL (`/api/ingest/claude-code`, `/api/ingest/codex`,
-`/api/ingest/opencode`, `/api/ingest/antigravity`);
+`/api/ingest/cursor`, `/api/ingest/opencode`, `/api/ingest/antigravity`);
 a bare `/api/ingest` answers `404`. See `AGENTS.md` §5 for the payload contract.
 
 ## Send Codex usage from a device
@@ -334,9 +354,11 @@ a bare `/api/ingest` answers `404`. See `AGENTS.md` §5 for the payload contract
 }
 ```
 
-On macOS, replace each `command` value above with
-`python3 ~/.codex/ai-activity-codex.py --hook`. The script answers the hook
-and starts its upload in a detached process without `setsid`.
+On macOS, or any Unix system without `setsid`, replace each `command`
+value above with `python3 ~/.codex/ai-activity-codex.py --hook`. The script
+answers the hook and starts its upload in a detached process without
+`setsid`. The one-command installer does the same on macOS or when `setsid`
+is missing.
 
 On Windows, use this instead, replacing `<user>` with your Windows user
 directory name (`--hook` answers Codex and starts the upload detached).
@@ -390,7 +412,7 @@ Codex asks you to review a new hook once (`/hooks`) before running it.
 Repeated `hook exited with code 1` errors can mean PowerShell rejected a
 quoted executable path before Python ran. Check the call operator and JSON
 escaping above; a successful `--hook` invocation returns exit code 0 and `{}`.
-Re-run the one-command installer to update all three AI Activity Codex hooks;
+Re-run the one-command installer to update all four AI Activity Codex hooks;
 it preserves your other hooks.
 
 If hooks succeed but console windows still flash, Codex CLI's shared
@@ -416,7 +438,7 @@ When you update `~/.codex/hooks.json`, re-copy `collectors/codex.py` to
 `~/.codex/ai-activity-codex.py` at the same time: an older script blocks on
 `codex.lock`, so the frequent `PostToolUse` runs would pile up behind it.
 
-What it does after every tool call and at the end of every turn:
+What it does on every prompt, after every tool call, at the end of a turn, and when a session ends:
 
 - Reads what was added to every rollout under `~/.codex/sessions` and
   `~/.codex/archived_sessions` since the last successful upload. Every
@@ -442,11 +464,14 @@ What it does after every tool call and at the end of every turn:
   it up. If Codex is driven without prompts (`codex exec`), run the script
   by hand or from cron after hitting a limit instead.
 - How far each file was sent is kept in `~/.cache/ai-activity/codex.json`,
-  per server and device key (a new one gets the whole history), and only
-  moves forward once the server accepted everything, so nothing
-  is lost while the server is down (no separate spool needed): the next
-  turn sends the backlog with its original times. Delete that file to send
-  everything again (safe: the server stores each response once).
+  per server and device key (a new one gets the whole history), and moves
+  forward as each file is accepted: it is saved (at most every 10 seconds)
+  as files are accepted and when a run ends (including after a failure or
+  the 15-minute limit), so accepted
+  files are not sent again and nothing is lost while the server is down (no
+  separate spool needed): the next turn sends the rest of the backlog with
+  its original times. Delete that file to send everything again (safe: the
+  server stores each response once).
 - `PostToolUse` sends a long turn's usage while it runs (Codex writes each
   response to the rollout as it comes), so the dashboard follows the turn
   instead of catching up at its end. A reply without any tool call waits
@@ -455,11 +480,12 @@ What it does after every tool call and at the end of every turn:
   Codex may delay this event until the session has been idle for 30 minutes;
   it is not an immediate replacement for `UserPromptSubmit` after a failed turn.
 - On Linux, `setsid -f` detaches the upload so Codex goes on at once;
-  `echo '{}'` is the (empty) JSON answer Codex expects from a hook. On macOS
-  and Windows, `--hook` prints that answer and detaches the worker. One run at a time,
-  with at most one waiting behind it (it reads the rollouts once its turn
-  comes, so any other run can stop at once); a run gives up after 15
-  minutes. The script is idempotent: it can
+  `echo '{}'` is the (empty) JSON answer Codex expects from a hook. On macOS,
+  Windows and Unix systems without `setsid`, `--hook` prints that answer and
+  detaches the worker; it catches read or launch errors (writing one stderr
+  line) and still exits 0. One run at a time, with at most one waiting behind
+  it (it reads the rollouts once its turn comes, so any other run can stop
+  at once); a run gives up after 15 minutes. The script is idempotent: it can
   also run by hand or from cron.
 
 ## Send Antigravity usage from a device
@@ -552,7 +578,8 @@ command after setup, while Antigravity is running and these hooks are enabled.
    and see diagnostics. Exit code 0 means supported entries were processed;
    warnings can still indicate skipped unsupported rows or databases, or an
    unavailable quota report (with its reason). Exit code 1 means a busy
-   database or an upload failure; fix it and run again.
+   database, a configuration error or an upload failure; fix it and run
+   again.
 6. Complete a new Antigravity turn and leave the dashboard open. Its existing
    5-second refresh should show supported persisted usage after collection.
    If it does not, check the hook is loaded, Python and script paths resolve
@@ -662,7 +689,9 @@ What it does:
   quotas, activity and conversations; it never writes them to the server.
 - The quota subprocess runs in an empty temporary directory, with stdin
   closed and its output bounded, without the Activity URL/key, and cannot
-  recursively trigger this collector's hooks. `agy usage --json` runs with
+  recursively trigger this collector's hooks: its environment carries
+  `AI_ACTIVITY_ANTIGRAVITY_QUOTA_PROBE=1`, which makes any hook it triggers
+  skip launching a collector. `agy usage --json` runs with
   `AGY_CLI_DISABLE_AUTO_UPDATE=true` and a 30-second limit, the print-mode
   `/usage` with 95 seconds. Versions older than 1.1.11 or an unrecognized
   version are never probed, since older print modes may treat `/usage` as
@@ -728,9 +757,13 @@ path in the command, with JSON-escaped backslashes and quotes:
 }
 ```
 
-The one-command installer uses the absolute installing interpreter and a
-PowerShell wrapper on Windows, so spaced interpreter and user paths work.
-Prefer it if Python is not on Cursor's PATH. Check the hook in Cursor's
+The one-command installer writes `ai-activity-cursor.ps1` beside the script
+and runs it with
+`powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "<wrapper>"`
+on Windows, using the absolute installing interpreter, so spaced
+interpreter and user paths work. It installs only `afterAgentResponse` and
+removes its own old `stop` entry. Prefer it if Python is not on Cursor's
+PATH. Check the hook in Cursor's
 Settings → Hooks / Hooks output channel; Cursor reloads the configuration
 on save (restart if it has not loaded).
 
@@ -759,7 +792,9 @@ counters from input. Hook configuration is described in
 **Privacy and retries.** Before answering `{}`, the hook retains only
 conversation/generation IDs, model, counts, timestamp and the local UTC
 offset in `~/.cache/ai-activity/cursor.db` (a private SQLite metrics journal,
-using Python's standard library). It never retains or uploads reply/prompt
+using Python's standard library). The hook queues the metrics within a
+5-second limit; if queuing or detaching fails it writes one stderr line and
+still prints `{}` and exits 0. It never retains or uploads reply/prompt
 text, email, paths or provider keys. If a hook has no timestamp, live receipt
 time is saved once; numeric epoch seconds/milliseconds and ISO timestamps
 are accepted. Retries and partial/final updates preserve time and offset.
@@ -776,9 +811,10 @@ Run it with `--replay` to resend retained history to the current target;
 changing the URL/key also replays it. The journal keeps one compact row per
 turn so history can be replayed; it grows with measured turns. Removing
 `cursor.db` while the collector is stopped erases that local history.
-Older `cursor-events/*.json` journals migrate once, preserving times and
-local days, with a safe server-deduplicated replay. Invalid legacy files
-are quarantined in `cursor-invalid/`; invalid rows cannot block other
+Older `~/.cache/ai-activity/cursor-events/*.json` journals migrate once,
+preserving times and local days, with a safe server-deduplicated replay.
+Invalid legacy files are quarantined in
+`~/.cache/ai-activity/cursor-invalid/`; invalid rows cannot block other
 metrics or upload unvalidated fields. A damaged SQLite database is kept
 for recovery, never silently replaced with an empty one.
 
@@ -797,11 +833,15 @@ Tests use synthetic hook fixtures; a real IDE turn remains to be verified.
 ## Send OpenCode usage from a device
 
 1. Create a device key as above (the same key serves every tool).
-2. Copy `collectors/opencode.py` to `~/.config/opencode/ai-activity-opencode.py`
-   and replace `<server>` and `<device key>` at its top (or set
-   `AI_ACTIVITY_URL` / `AI_ACTIVITY_KEY` in the environment OpenCode runs in).
+2. Copy `collectors/opencode.py` to
+   `~/.config/opencode/ai-activity-opencode.py` (or
+   `$XDG_CONFIG_HOME/opencode/ai-activity-opencode.py` when
+   `XDG_CONFIG_HOME` is set) and replace `<server>` and `<device key>` at
+   its top (or set `AI_ACTIVITY_URL` / `AI_ACTIVITY_KEY` in the environment
+   OpenCode runs in).
 3. Copy `collectors/opencode-plugin.js` to
-   `~/.config/opencode/plugins/ai-activity.js`. OpenCode loads it at start.
+   `~/.config/opencode/plugins/ai-activity.js` (or the `plugins` folder
+   under `$XDG_CONFIG_HOME/opencode`). OpenCode loads it at start.
 
 On Windows, `~` is your user directory (`C:\Users\<user>`), for OpenCode's
 folders too, and the plugin runs `python` instead of `python3`: it must be
@@ -810,9 +850,11 @@ on OpenCode's PATH.
 What it does:
 
 - The plugin runs the collector, detached, when OpenCode starts and
-  whenever a session goes idle (one run at a time).
+  whenever a session goes idle (one run at a time; a trigger during a run
+  schedules one more run after it).
 - The collector reads OpenCode's own database
-  (`~/.local/share/opencode/opencode.db`, read-only) and sends **one entry
+  (`~/.local/share/opencode/opencode.db`, or under `XDG_DATA_HOME` /
+  `OPENCODE_DB`, read-only) and sends **one entry
   per assistant message** (keyed by its `msg_…` id) with its token counts,
   provider and model (stored as `provider/model`) and the machine's UTC
   offset at that time. It selects numeric fields only: prompts, replies,
@@ -849,15 +891,19 @@ Each tool has one Python script in `collectors/`. They share the same design:
   provider). Prompts, replies, tool output, titles, paths and provider keys
   never leave the device.
 - **The key only goes to your server.** Uploads never follow an HTTP
-  redirect: a redirect fails the run (progress unchanged) instead of
-  sending the device key somewhere else.
-- **Progress only moves on success.** How far each source was sent is kept
-  under `~/.cache/ai-activity/` (JSON offsets, or Cursor's SQLite
-  checkpoints), saved once the server accepted it. While the server is down
-  nothing moves: the next run sends the backlog with its original times.
-  Delete JSON offsets, or run Cursor with `--replay`, to resend history;
-  the server stores each message once, and a message seen again with more
-  output tokens replaces its partial counts.
+  redirect: a redirect fails the run (progress does not advance past the
+  refused batch) instead of sending the device key somewhere else.
+- **Progress only advances for accepted work.** How far each source was
+  sent is kept under `~/.cache/ai-activity/` (JSON offsets/checkpoints, or
+  Cursor's SQLite journal), saved after the server accepted it. Codex saves
+  each accepted file as it goes and when a run ends (including a failure or
+  timeout); Cursor and OpenCode save after each accepted batch; Antigravity
+  saves accepted responses when a pass ends (including a failed pass);
+  Claude Code saves once all of a run's uploads were accepted. While the
+  server is down unaccepted work stays queued: the next run sends the
+  backlog with its original times. Delete JSON progress, or run Cursor with
+  `--replay`, to resend history; the server stores each message once, and
+  a message seen again with more output tokens replaces its partial counts.
 - **Progress is per server and key.** The progress store keeps one set of
   offsets per server URL and device key (JSON `{"targets": {"<fingerprint>":
   …}}`, or Cursor's `targets` table; the fingerprint is the first 16 hex
@@ -871,65 +917,94 @@ Each tool has one Python script in `collectors/`. They share the same design:
   Claude Code's and Codex's progress also records which message fields it
   was sent with (`"fields"`): a collector that sends new fields sends its
   history once more, and the server fills them in on messages it stored
-  without them (nothing is counted twice).
-- **Never in the tool's way.** Called from a hook or the status line, a
-  script answers at once and uploads from a detached copy of itself
-  (Linux/macOS: its own session; Windows: out of the console, the process
-  group and, when permitted, the parent job). A failure prints one line on
-  stderr and exits 1; the tool is never blocked, and the next run retries.
+  without them (nothing is counted twice). Antigravity carries over its
+  older single-target `{"scope": sha256(url + "\n" + key), …}` file when
+  that scope matches the current server and key. A malformed JSON progress
+  file starts over (a replay the server deduplicates); a damaged Cursor
+  SQLite journal is kept for recovery instead.
+- **Never in the tool's way.** Called from a hook, status line or plugin
+  trigger, a script answers at once and uploads from a detached copy of
+  itself (Linux/macOS: its own session; Windows: out of the console, the
+  process group and, when permitted, the parent job). Codex, Cursor and
+  Antigravity hook modes print their hook JSON (`{}`, or
+  `{"decision":"stop"}` for Antigravity's `Stop`) and exit 0 even when
+  queuing fails (writing one stderr line where caught); Claude Code's hook
+  and status line print nothing on success, and a launch failure writes one
+  stderr line and exits 1. OpenCode's plugin ignores spawn errors.
+  Foreground runs write errors to stderr and exit 1; the tool is never
+  blocked, and the next run retries.
 - **One upload at a time.** A lock file in `~/.cache/ai-activity/`
-  (`flock`; on Windows `msvcrt` on its first byte) serializes runs. Where
-  hooks fire often (Claude Code, Codex, Antigravity), one more run may wait behind the
-  active one and any other exits at once: the waiter reads the sources only
-  once its turn comes, so it sends what they would have.
+  (`flock`; on Windows `msvcrt` on its first byte) serializes runs. Claude
+  Code, Codex and Cursor runs, and Antigravity hook workers, allow one
+  active run and at most one waiting behind it; any other run exits at
+  once, and the waiter reads the sources only when its turn comes, so it
+  sends what they would have. (Antigravity's worker then waits two seconds
+  for metadata to flush; other Antigravity runs wait on the collection
+  lock.) Cursor's SQLite schema setup is serialized by
+  `cursor-db-init.lock`. OpenCode runs wait on `opencode.lock`, and its
+  plugin coalesces triggers into one active run plus at most one rerun.
 - **Idempotent.** Any script can also run by hand or from cron
-  (Task Scheduler on Windows): it sends only what is new.
+  (Task Scheduler on Windows): it sends only what is new. In Claude Code,
+  use `--worker` for a token upload; no argument is the status line.
 - **Versioned.** Each script has a `VERSION` at its top and sends it with
-  every upload. When the server has a newer one, the script says so on
-  stderr and in `~/.cache/ai-activity/update-available-<tool>` (removed
-  once up to date), and Settings → Devices flags that device's collector
-  as outdated. To update, run the device's install command again (or copy
-  the new script by hand). The server never sends code: updates are
-  always yours to run. A collector too old for the server (`426`) keeps
-  its backlog, which goes out once it is updated.
+  every upload. When the server has a newer one, a foreground run says so on
+  stderr and the collector writes it to
+  `~/.cache/ai-activity/update-available-<tool>` (removed once up to date),
+  and Settings → Devices flags that device's collector as outdated. To
+  update, run the device's install command again (or copy the new script by
+  hand). The server never sends code: updates are always yours to run. A
+  collector too old for the server (`426`) keeps its backlog, which goes
+  out once it is updated.
 
 | Script | Copy to | Run by | Reads | Progress file | Locks |
 | --- | --- | --- | --- | --- | --- |
 | `claude-code.py` | `~/.claude/ai-activity-claude-code.py` (Windows status wrapper: `.ps1` next to it) | the `UserPromptSubmit`, `PostToolUse`, `Stop`, `StopFailure` and `SessionEnd` hooks (tokens); the statusLine, every refresh (quotas, context) | `~/.claude/projects/**/*.jsonl` (sessions and subagents) | `offsets.json` (byte offset per transcript), `status.json` (posted/pending status and recent contexts per target) | `lock`, `waiter.lock`, `status-state.lock`, `status-<target>.lock` |
-| `codex.py` | `~/.codex/ai-activity-codex.py` | the `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd` hooks | `~/.codex/sessions`, `~/.codex/archived_sessions` (`CODEX_HOME`) | `codex.json` (byte offset per rollout) | `codex.lock`, `codex-waiter.lock` |
-| `cursor.py` | `~/.cursor/hooks/ai-activity-cursor.py` (Windows: `.ps1` next to it) | `afterAgentResponse` user hook | stdin metrics, then `cursor.db` | `cursor.db` (metrics and one revision checkpoint per target; `--replay` resets the current target) | SQLite transactions, `cursor.lock`, `cursor-waiter.lock` |
-| `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` | `opencode-plugin.js`, at start and on `session.idle` | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent) | `opencode.lock` |
-| `antigravity.py` | `~/.gemini/ai-activity-antigravity.py` | the `PostInvocation` and `Stop` hooks | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/*.db` (`GEMINI_CLI_HOME`); quotas from `agy`, opt-in | `antigravity.json` (per database), `antigravity-quota.json` | `antigravity.lock`, `antigravity-waiter.lock`, `antigravity-quota.lock` |
+| `codex.py` | `~/.codex/ai-activity-codex.py` | the `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd` hooks; by hand or cron | `~/.codex/sessions`, `~/.codex/archived_sessions` (`CODEX_HOME`) | `codex.json` (byte offset and parser state per rollout) | `codex.lock`, `codex-waiter.lock` |
+| `cursor.py` | `~/.cursor/hooks/ai-activity-cursor.py` (Windows: `ai-activity-cursor.ps1` next to it) | `afterAgentResponse` user hook; by hand or cron | stdin metrics, then `cursor.db` | `cursor.db` (metrics and one revision checkpoint per target; `--replay` resets the current target) | SQLite transactions, `cursor-db-init.lock`, `cursor.lock`, `cursor-waiter.lock` |
+| `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and on `session.idle`; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database) | `opencode.lock` |
+| `antigravity.py` | `~/.gemini/ai-activity-antigravity.py` (`GEMINI_CLI_HOME`) | the `PostInvocation` and `Stop` hooks; by hand or cron | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/*.db` (`GEMINI_CLI_HOME`); quotas from `agy`, opt-in | `antigravity.json` (per database checkpoints), `antigravity-quota.json` (quota probe throttle) | `antigravity.lock`, `antigravity-waiter.lock`, `antigravity-quota.lock` |
 
 How each one is started:
 
 - `claude-code.py`: `--hook` (the hooks) reads the hook's JSON on stdin
   (never sent), starts `claude-code.py --worker` detached, and prints
-  nothing. Without arguments (the statusLine), it hands the status line's
-  JSON to `claude-code.py --worker --status`, which posts the quotas and
-  context fill. `--worker` alone collects the tokens in the foreground: run
-  `python3 ~/.claude/ai-activity-claude-code.py --worker` (on Windows,
-  `python "<path>" --worker`) to see errors while setting up.
+  nothing. Without arguments (the statusLine), it reads the status line's
+  JSON and hands it to `claude-code.py --worker --status`, which posts the
+  quotas and context fill. `--worker` alone collects the tokens in the
+  foreground: run `python3 ~/.claude/ai-activity-claude-code.py --worker`
+  (on Windows, `python "<path>" --worker`) to see errors while setting up.
 - `codex.py`: without arguments, collects in the foreground (by hand, cron,
-  and the Linux hooks, which detach it with `setsid -f`). `--hook`
-  (the macOS and Windows hooks) prints `{}` for Codex and starts the script
-  again detached.
-- `cursor.py`: `--hook` allowlists stdin metrics into its local journal,
-  prints `{}`, and starts itself detached. Without arguments it uploads
-  unaccepted journal entries in the foreground (also suitable for cron).
-- `opencode.py`: without arguments, collects in the foreground; the plugin
-  starts it detached, one run at a time.
-- `antigravity.py`: without arguments, collects in the foreground and
-  prints diagnostics (skipped rows or databases, quota availability). With
-  `AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1` it then asks `agy` for its quotas
-  (`agy usage --json`, or `agy -p /usage` before agy 1.5.22).
-  `--post-invocation` and `--hook` answer the hook (`{}`, or
-  `{"decision":"stop"}` for `Stop`) and start a detached worker, which
-  waits 2 seconds for Antigravity to write its metadata.
+  and Linux hooks, which detach it with `setsid -f`). `--hook` (the macOS
+  and Windows hooks and Unix systems without `setsid`) reads the payload on
+  stdin, prints `{}` and starts the script again detached; it still exits 0
+  if reading or detaching fails, with one line on stderr.
+- `cursor.py`: `--hook` allowlists stdin metrics into its local journal
+  within a 5-second limit, prints `{}`, and starts itself detached; a queue
+  or detach failure writes one stderr line and it still prints `{}` and
+  exits 0. Without arguments it uploads unaccepted journal entries in the
+  foreground (also suitable for cron), exiting 1 on failure. `--replay`
+  (with a foreground run) resets the current target's checkpoint and
+  resends retained history.
+- `opencode.py`: without arguments, collects in the foreground (also by
+  hand or cron); the plugin starts it detached and coalesces triggers into
+  one active run at a time plus one follow-up run.
+- `antigravity.py`: without arguments, collects in the foreground (by hand,
+  cron or a scheduled task) and writes diagnostics to stderr (skipped rows
+  or databases, quota availability). With `AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1`
+  it then asks `agy` for its quotas (`agy usage --json`, or `agy -p /usage`
+  before agy 1.5.22). `--post-invocation` and `--hook` answer the hook
+  (`{}`, or `{"decision":"stop"}` for `Stop`) and start a detached
+  `--hook-worker` (internal), which waits two seconds after acquiring the
+  collection lock for Antigravity to write its metadata and allows one
+  active worker plus one waiter. A launch failure writes stderr and the
+  hook still answers JSON and exits 0. Antigravity runs have no time limit.
 
-Claude Code, Codex, Cursor and OpenCode runs give up after 15 minutes (the progress
-already accepted is kept). The payloads each script sends are described in
-`AGENTS.md` §5.
+Claude Code, Codex, Cursor and OpenCode runs give up after 15 minutes
+(Antigravity runs have no time limit). Progress already recorded is kept:
+Codex saves each accepted file as it goes and at exit, Cursor and OpenCode
+after each accepted batch, Antigravity each accepted response when its pass
+ends, and Claude Code once all of a run's uploads were accepted. The
+payloads each script sends are described in `AGENTS.md` §5.
 
 ## Collector CI
 
