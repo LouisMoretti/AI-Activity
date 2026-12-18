@@ -474,7 +474,7 @@ README's Codex Stop hook; `test/opencode-collector.test.js` runs
 `collectors/opencode.py` through its plugin on a fake OpenCode database;
 `test/antigravity-collector.test.js` runs `collectors/antigravity.py` on
 synthetic Antigravity databases; `test/cursor-collector.test.js` covers
-synthetic Cursor hooks, ingestion, retries and privacy; `test/install.test.js` runs `/install.sh`
+synthetic Cursor hooks, ingestion, retries, privacy and start-up imports; `test/install.test.js` runs `/install.sh`
 (and, on Windows, `/install.ps1`) in a temporary home, and
 `test/installed-collectors.test.js` runs each installed hook or plugin
 end to end through the install command;
@@ -1004,6 +1004,24 @@ Components never branch on live vs demo: both sources map into the same
   history to the current target). Locks: `cursor-waiter.lock` and
   `cursor.lock` (one uploader, one waiter) and `cursor-db-init.lock` (schema
   setup); the checkpoint advances after each accepted batch (§5).
+  Overhead is measured by `node scripts/bench/cursor.ts` (issue #243: real
+  hooks, workers and a throwaway real server in a temp HOME; CPU time, peak
+  RSS and I/O taken inside each process, median and max of repeated runs;
+  Linux only, Windows and macOS are not measured; not part of `npm test`).
+  Budgets, set from a 3.2 GHz desktop CPU with 2x headroom, a yardstick for
+  reviews and not enforced in CI (time varies by machine): a hook at most
+  200 ms wall and 150 ms CPU and 40 MiB whatever the journal size (measured
+  95 ms, 75 ms, 22 MiB, flat from 0 to 100,000 turns); a worker with nothing
+  to upload at most 150 ms CPU (75 ms); an upload at most 0.2 ms CPU per turn
+  and 64 MiB (0.085 ms, 31 MiB at 100,000 turns); the journal about 440 bytes
+  per turn (42 MiB at 100,000, unbounded, see issue #336); 50 simultaneous hooks all
+  stored, each under 2.5 s (200 on a saturated CPU lose a few to the 5 s
+  limit: every hook starts a worker, half of a burst's CPU, issue #335). The hook and a worker with nothing to send never
+  import the network stack (`urllib.request` pulls in `ssl`, `http.client`
+  and `email`, a third of a process's start-up CPU), and a process builds
+  one opener, not one per post (a fresh one costs 37 ms of CPU and left
+  garbage that took a 100,000-turn import to 80 MiB):
+  `test/cursor-collector.test.js` checks both.
 - The Antigravity collector (`collectors/antigravity.py`, copied to
   `~/.gemini/ai-activity-antigravity.py`, or under `GEMINI_CLI_HOME`; hooks
   in `~/.gemini/config/hooks.json`) has `--post-invocation` (the
