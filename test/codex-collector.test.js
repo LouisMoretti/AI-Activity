@@ -89,8 +89,8 @@ describe("Codex collector (hooks from README.md)", () => {
   const S1 = "01a0b861-4cf4-7f10-8e5b-8d110992ee04";
   const S0 = "019e0073-fee0-7000-8000-000000000000";
   const summary = async () => (await req(srv.base, "GET", "/api/u/admin/summary?tool=codex", { headers: asNewClient() })).json.total;
-  const install = (server, k = key) => fs.writeFileSync(path.join(home, ".codex", "ai-activity-codex.py"),
-    SCRIPT.replace("<server>", server).replace("<device key>", k));
+  const install = (server, k = key, script = SCRIPT) => fs.writeFileSync(path.join(home, ".codex", "ai-activity-codex.py"),
+    script.replace("<server>", server).replace("<device key>", k));
   const cacheFile = () => path.join(home, ".cache", "ai-activity", "codex.json");
   /** The offsets of the test server and key, and the whole file. */
   const state = () => targetOffsets(cacheFile(), srv.base, key) ?? {};
@@ -460,6 +460,30 @@ describe("Codex collector (hooks from README.md)", () => {
       fs.writeFileSync(cacheFile(), JSON.stringify(state()));
       assert.deepEqual(await refresh(rec.base), all, "the old shape is dropped");
       assert.deepEqual(Object.keys(JSON.parse(saved())), ["targets"]);
+    } finally {
+      install(srv.base);
+      await rec.close();
+    }
+  });
+
+  test("a rollout read in small pieces gives the same messages, quotas, context and offsets", async () => {
+    // A long session is read CHUNK bytes at a time (whole lines): with a tiny
+    // chunk every line (and the broken and unfinished ones) crosses a piece.
+    const small = SCRIPT.replace("CHUNK = 8 << 20", "CHUNK = 97");
+    assert.notEqual(small, SCRIPT);
+    const rec = await recordingServer();
+    const everything = async (script) => {
+      fs.rmSync(cacheFile(), { force: true });
+      install(rec.base, key, script);
+      await run(hookCommand, env);
+      await collectorsDone();
+      return { batches: rec.batches.splice(0), offsets: targetOffsets(cacheFile(), rec.base, key) };
+    };
+    try {
+      const whole = await everything(SCRIPT);
+      const pieces = await everything(small);
+      assert.ok(whole.batches.length >= 2 && whole.batches.some((b) => b.messages.length));
+      assert.deepEqual(pieces, whole);
     } finally {
       install(srv.base);
       await rec.close();
