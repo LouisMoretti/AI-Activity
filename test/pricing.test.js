@@ -3,11 +3,15 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import Database from "better-sqlite3";
 import {
   contextBandOf, cursorModel, explainPrice, longContextThresholds, parsePricingFile, periodOf, priceGroup, priceModelId,
   PRICES, valueOf,
 } from "../shared/pricing.ts";
 import { catalogOf, toEntry } from "../server/lib/litellm.ts";
+import { versionedCache } from "../server/lib/http.ts";
 
 const M = 1_000_000;
 /** A group with only the given counts; `at` dates it (pricing period). */
@@ -423,5 +427,38 @@ describe("Cursor model names (#271)", () => {
     assert.equal(value("anthropic/claude-4.6-opus-high", { input: M }), null);
     // Other tools' names are never rewritten.
     assert.equal(value("claude-4.6-opus-high", { tool: "antigravity", input: M }), null);
+  });
+});
+
+describe("versioned cache (admin pricing, issue #274)", () => {
+  test("reuses a value until the database or the key changes", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-cache-"));
+    const file = path.join(dir, "t.db");
+    const db = new Database(file);
+    try {
+      db.exec("CREATE TABLE t (x INTEGER)");
+      const cached = versionedCache(db);
+      let runs = 0;
+      const compute = (tag) => { runs++; return `${tag}:${runs}`; };
+      const catalogA = {};
+      const catalogB = {};
+      assert.equal(cached(catalogA, () => compute("a")), "a:1");
+      assert.equal(cached(catalogA, () => compute("a")), "a:1");
+      assert.equal(runs, 1, "repeated reads recompute nothing");
+      db.prepare("INSERT INTO t VALUES (1)").run();
+      assert.equal(cached(catalogA, () => compute("a")), "a:2");
+      assert.equal(runs, 2, "a write on this connection invalidates");
+      assert.equal(cached(catalogB, () => compute("b")), "b:3");
+      assert.equal(runs, 3, "a new catalog (a refresh) invalidates");
+      // Another connection's write (the CLI, a restore) changes data_version.
+      const other = new Database(file);
+      other.prepare("INSERT INTO t VALUES (2)").run();
+      other.close();
+      assert.equal(cached(catalogB, () => compute("b")), "b:4");
+      assert.equal(runs, 4, "a write from another connection invalidates");
+    } finally {
+      db.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

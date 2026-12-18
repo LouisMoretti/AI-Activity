@@ -1,15 +1,15 @@
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import {
-  DELETE_ACCOUNT_PHRASE, DELETE_ACTIVITY_PHRASE, type PanelSettings, type AdminOverview, type AdminPricing, type SiteAnalyticsOverview, type AdminSettings, type AdminUser, type DeletedAccount, type DeletedActivity,
+  DELETE_ACCOUNT_PHRASE, DELETE_ACTIVITY_PHRASE, type PanelSettings, type AdminOverview, type AdminPricing, type SiteAnalyticsOverview, type AdminSettings, type AdminUser, type DeletedAccount, type DeletedActivity, type LiteLLMStatus, type UnpricedModel,
 } from "../../shared/types.ts";
 import {
   adminOverview, unpricedModels, deleteAccount, deleteUserActivity, deleteUserSessions, getUser, listAdminUsers, setUserAdmin,
   setSignupOpen, setUserDisabled, signupOpen, previewSeedSettings, seedPreviewData, setPanelSettings, validLayout, type UserRow,
 } from "../db/queries.ts";
-import { PRICE_ALIASES, PRICES, PRICING_VERSION } from "../../shared/pricing.ts";
+import { PRICE_ALIASES, PRICES, PRICING_VERSION, type Catalog } from "../../shared/pricing.ts";
 import { nowSec, type DB } from "../db/schema.ts";
 import type { LiteLLM } from "../lib/litellm.ts";
-import { readJson } from "../lib/http.ts";
+import { readJson, versionedCache } from "../lib/http.ts";
 import { parsePreviewSeed } from "../lib/preview-seed.ts";
 import type { ViewerEnv } from "../lib/viewer-auth.ts";
 import type { SiteAnalytics } from "./analytics.ts";
@@ -100,17 +100,32 @@ export function userRoutes(db: DB) {
 
 /** Admin panel: server-wide overview and settings. */
 export function adminRoutes(db: DB, analytics: SiteAnalytics, preview = false, litellm: LiteLLM | null = null) {
+  const offStatus: LiteLLMStatus = { url: null, fetched_at: null, models: 0, error: null };
+  // Grouping every event of every account is a full index scan: reuse the
+  // answer until usage or the fallback catalog changes.
+  const cachedUnpriced = versionedCache<Catalog | null, UnpricedModel[]>(db);
+  const pricing = (): AdminPricing => {
+    const catalog = litellm?.catalog() ?? null;
+    return {
+      pricing_version: PRICING_VERSION,
+      priority: { prices: PRICES.length, aliases: PRICE_ALIASES.length },
+      litellm: litellm?.status() ?? offStatus,
+      unpriced: cachedUnpriced(catalog, () => unpricedModels(db, catalog)),
+    };
+  };
   return new Hono<ViewerEnv>()
     .use(requireAdmin)
     .get("/overview", (c) => c.json<AdminOverview>(adminOverview(db)))
     .get("/analytics", (c) => c.json<SiteAnalyticsOverview>(analytics.overview()))
     // Where API-equivalent values come from, and the models still unpriced.
-    .get("/pricing", (c) => c.json<AdminPricing>({
-      pricing_version: PRICING_VERSION,
-      priority: { prices: PRICES.length, aliases: PRICE_ALIASES.length },
-      litellm: litellm?.status() ?? { url: null, fetched_at: null, models: 0, error: null },
-      unpriced: unpricedModels(db, litellm?.catalog() ?? null),
-    }))
+    .get("/pricing", (c) => c.json<AdminPricing>(pricing()))
+    // Download the LiteLLM list now instead of waiting for the daily check.
+    // One download at a time: concurrent refreshes share it (LiteLLM.refresh).
+    .post("/pricing/refresh", async (c) => {
+      if (!litellm) return c.json<LiteLLMStatus>(offStatus);
+      await litellm.refresh();
+      return c.json<LiteLLMStatus>(litellm.status());
+    })
     .get("/settings", (c) => c.json<AdminSettings>({ signup_open: signupOpen(db) }))
     .get("/preview-seed", (c) => preview
       ? c.json({ config: previewSeedSettings(db) })

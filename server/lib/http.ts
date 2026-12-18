@@ -1,5 +1,6 @@
 import type { Context, MiddlewareHandler } from "hono";
 import type { DB } from "../db/schema.ts";
+import { dbVersion } from "../db/queries.ts";
 import { HTTPException } from "hono/http-exception";
 
 /** Parse a JSON body, turning malformed input into a 400. */
@@ -74,12 +75,12 @@ const CACHE_MAX = 500;
  */
 export function readCache(db: DB): MiddlewareHandler {
   const cache = new Map<string, { version: string; at: number; body: string }>();
-  const changes = db.prepare("SELECT total_changes() AS n");
+  const versionOf = dbVersion(db);
   return async (c, next) => {
     if (c.req.method !== "GET") return next();
     const url = new URL(c.req.url);
     const key = url.pathname + url.search;
-    const version = `${(changes.get() as { n: number }).n}:${db.pragma("data_version", { simple: true })}`;
+    const version = versionOf();
     const hit = cache.get(key);
     if (hit && hit.version === version && Date.now() - hit.at < CACHE_TTL_MS) {
       return c.body(hit.body, 200, { "content-type": "application/json" });
@@ -89,5 +90,23 @@ export function readCache(db: DB): MiddlewareHandler {
     cache.delete(key);
     cache.set(key, { version, at: Date.now(), body: await c.res.clone().text() });
     if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!);
+  };
+}
+
+/**
+ * A one-entry cache of a computed value, reused while the database and
+ * `key` stay the same (like readCache; e.g. a model catalog replaced on a
+ * new download changes the key). A value that changes with time should keep
+ * its own TTL; this one assumes it does not change until the DB or key does.
+ */
+export function versionedCache<TKey, TValue>(db: DB): (key: TKey, compute: () => TValue) => TValue {
+  const versionOf = dbVersion(db);
+  let hit: { version: string; key: TKey; value: TValue } | null = null;
+  return (key, compute) => {
+    const version = versionOf();
+    if (hit && hit.version === version && hit.key === key) return hit.value;
+    const value = compute();
+    hit = { version, key, value };
+    return value;
   };
 }
