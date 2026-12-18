@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import type { PreviewSeedConfig } from "../../../shared/types.ts";
+  import { TOOLS, type PreviewSeedConfig } from "../../../shared/types.ts";
   import { api } from "../lib/api.ts";
 
   let json = $state("");
@@ -48,7 +48,7 @@
   <label for="preview-seed-json">Sample settings (JSON)</label>
   {#if loading}<p role="status">Loading sample settings…</p>{/if}
   <textarea id="preview-seed-json" bind:value={json} spellcheck="false" rows="17" disabled={generating} aria-describedby="preview-seed-help"></textarea>
-  <small id="preview-seed-help">1–365 days, 1–20 events per day, up to 5,000 events. Use supported tool slugs: claude-code, codex, antigravity, opencode.</small>
+  <small id="preview-seed-help">1–365 days, 1–20 events per day, up to 5,000 events. Use supported tool slugs: {TOOLS.join(", ")}.</small>
   <button type="button" disabled={generating || !json} onclick={generate}>{generating ? "Generating…" : "Generate sample data"}</button>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if result}<p class="success" role="status">{result}</p>{/if}
