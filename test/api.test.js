@@ -216,6 +216,26 @@ describe("basics (signed in as the test admin)", () => {
     assert.equal(after.events - mid.events, 1);
   });
 
+  test("the same message id from two devices of one account is one row (Remote Control, a resumed session)", async () => {
+    const other = (await newDevice(srv.base, "second-machine")).key;
+    const mid = await stats();
+    const msg = event({ event_id: "msg_two_devices", session_id: "rc-session" });
+    assert.equal((await req(srv.base, "POST", "/api/ingest/claude-code", { body: msg, key })).json.stored, true);
+    // The other device replays the same response, in either shape, with the same or fewer output tokens.
+    assert.equal((await req(srv.base, "POST", "/api/ingest/claude-code", { body: msg, key: other })).json.deduped, true);
+    const batch = { messages: [{ message_id: "msg_two_devices", session_id: "rc-session", model: msg.model, occurred_at: msg.occurred_at, usage: msg.usage }], collector: collector("claude-code") };
+    assert.deepEqual((await req(srv.base, "POST", "/api/ingest/claude-code", { body: batch, key: other })).json,
+      { ok: true, messages: 1, stored: 0, updated: 0, deduped: 1 });
+    // A final entry with more output tokens updates the one row, whichever device sends it.
+    const final = { ...msg, usage: { ...msg.usage, output_tokens: msg.usage.output_tokens + 500 } };
+    assert.equal((await req(srv.base, "POST", "/api/ingest/claude-code", { body: final, key: other })).json.updated, true);
+    const after = await stats();
+    assert.equal(after.events - mid.events, 1);
+    assert.equal(after.total_tokens - mid.total_tokens, 180 + 500);
+    const sessions = (await req(srv.base, "GET", "/api/u/admin/sessions?limit=50")).json.sessions;
+    assert.equal(sessions.filter((s) => s.session_id === "rc-session").length, 1);
+  });
+
   test("batch of transcript messages: one row per message id", async () => {
     const mid = await stats();
     const msg = (id, out) => ({ message_id: id, session_id: "batch-s", model: "claude-opus-5-5", occurred_at: Math.floor(Date.now() / 1000), usage: { input_tokens: 10, output_tokens: out } });
