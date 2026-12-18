@@ -323,7 +323,7 @@ the server only adds the missing offsets.
 
 The tool is part of the URL (`/api/ingest/claude-code`, `/api/ingest/codex`,
 `/api/ingest/cursor`, `/api/ingest/opencode`, `/api/ingest/antigravity`);
-a bare `/api/ingest` answers `404`. See `AGENTS.md` §5 for the payload contract.
+a bare `/api/ingest` answers `404`. See [the ingestion reference](docs/ingestion.md) for the payload contract.
 
 ## Send Codex usage from a device
 
@@ -1010,7 +1010,7 @@ Claude Code, Codex, Cursor and OpenCode runs give up after 15 minutes
 Codex saves each accepted file as it goes and at exit, Cursor and OpenCode
 after each accepted batch, Antigravity each accepted response when its pass
 ends, and Claude Code once all of a run's uploads were accepted. The
-payloads each script sends are described in `AGENTS.md` §5.
+payloads each script sends are described in [the ingestion reference](docs/ingestion.md).
 
 ## Collector CI
 
