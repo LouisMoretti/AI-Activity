@@ -1,0 +1,61 @@
+name: Pricing drift
+
+on:
+  # Weekly check (issue #273): differences between the verified rates in
+  # shared/pricing.json and LiteLLM's price list, or new models in the lines
+  # the file prices, open or update one issue. The file is never edited here.
+  schedule:
+    - cron: "17 7 * * 1" # Mondays, 07:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: pricing-drift
+  cancel-in-progress: false
+
+jobs:
+  drift:
+    name: Compare rates with LiteLLM
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Compare verified rates with LiteLLM
+        id: drift
+        run: node scripts/pricing-drift.ts --out "$RUNNER_TEMP/pricing-drift.md"
+      - name: Note that there is no drift
+        if: ${{ steps.drift.outputs.drift == 'false' }}
+        run: |
+          echo "No pricing drift: ${{ steps.drift.outputs.compared }} models compared with LiteLLM." >> "$GITHUB_STEP_SUMMARY"
+      - name: Open or update the pricing drift issue
+        if: ${{ steps.drift.outputs.drift == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DIFFERENCES: ${{ steps.drift.outputs.differences }}
+          NEW_MODELS: ${{ steps.drift.outputs.new_models }}
+          COMPARED: ${{ steps.drift.outputs.compared }}
+        run: |
+          title="Pricing drift: verified rates vs LiteLLM"
+          report="$RUNNER_TEMP/pricing-drift.md"
+          body=$(printf '%s\n\n%s\n' \
+            "Weekly run $RUN_URL compared $COMPARED models priced in both \`shared/pricing.json\` and LiteLLM: $DIFFERENCES rate or threshold difference(s), $NEW_MODELS new model(s)." \
+            "$(cat "$report")")
+          number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
+            --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+            echo "Commented on #$number" >> "$GITHUB_STEP_SUMMARY"
+          else
+            url=$(gh issue create --title "$title" --label enhancement --label infra --body "$body")
+            echo "Opened $url" >> "$GITHUB_STEP_SUMMARY"
+          fi
