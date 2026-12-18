@@ -977,7 +977,9 @@ How each one is started:
   and Linux hooks, which detach it with `setsid -f`). `--hook` (the macOS
   and Windows hooks and Unix systems without `setsid`) reads the payload on
   stdin, prints `{}` and starts the script again detached; it still exits 0
-  if reading or detaching fails, with one line on stderr.
+  if reading or detaching fails, with one line on stderr. Rollouts are read in
+  pieces of 8 MiB of whole lines, so memory does not grow with the length of
+  a session.
 - `cursor.py`: `--hook` allowlists stdin metrics into its local journal
   within a 5-second limit, prints `{}`, and starts itself detached; a queue
   or detach failure writes one stderr line and it still prints `{}` and

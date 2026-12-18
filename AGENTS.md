@@ -486,6 +486,19 @@ meter levels and `test/cli-env.test.js` the environment the real CLI smoke
 gives the tools. Lists that must follow a source of truth are derived from it
 (supported tools from `TOOLS`, tools with a quota view from `QUOTA_TOOLS`) and
 `test/widgets.test.js` checks the panel options against them.
+Benchmarks (issue #194): `node scripts/bench/codex.ts` (Linux, Python 3; about
+ten minutes, `--quick` for a short run, `--only <scenarios>`, `--reps`,
+`--json`, `--collector <file>` to compare another copy of the script) measures
+`collectors/codex.py` in a temporary HOME and CODEX_HOME made of synthetic
+rollouts, against a throwaway real server behind a counting proxy that also
+plays slow, refusing and unresponsive servers: hook latency (README's `setsid`
+command and `--hook`) apart from the detached worker, CPU time, peak RSS,
+bytes read and written and requests, for first imports of 100 to 50,000
+responses and one 176 MiB rollout, steady state, many rollouts, failing
+servers, the time limit, concurrent hooks and a run waiting for a lock, and
+checks that every response is stored once with the generated token counts.
+It never touches the real home. Windows and macOS are not measured. Not part of
+`npm test`; its results are in the pull request that added it.
 Browser tests: `npm run test:browser` (after `npm run build`) runs
 `test/browser/*.test.js` in a real Chromium through Playwright (the
 `playwright` library under `node --test`, no other runner), against a test
@@ -837,6 +850,7 @@ shared/pricing.ts      API-equivalent value: lookup, priceGroup / explainPrice
 shared/collectors.ts   collector versions: latest and minimum per tool
 shared/litellm.ts, shared/pricing-drift.ts  LiteLLM list parsing and the weekly pricing drift comparison
 scripts/            backup, restore, pricing-drift, dev-env (.env for `npm run dev`)
+scripts/bench/      collector overhead benchmarks (codex.ts; not part of `npm test`)
 web/
   src/lib/api.ts          typed fetch client (401 → UnauthorizedError)
   src/lib/view-model.ts   what components render (DashboardVM)
@@ -961,7 +975,8 @@ Components never branch on live vs demo: both sources map into the same
   Linux uses `setsid -f` (the installer picks `--hook` where `setsid` is
   missing) and Windows uses PowerShell's `&` with `--hook`. It reads
   the rollouts under `~/.codex/sessions` and `archived_sessions` (`CODEX_HOME`
-  replaces `~/.codex`; offsets in `~/.cache/ai-activity/codex.json`, saved
+  replaces `~/.codex`; each in pieces of 8 MiB of whole lines, so memory does
+  not follow a session's length; offsets in `~/.cache/ai-activity/codex.json`, saved
   as files are accepted (at most every 10 seconds) and when a run ends,
   even cut short by an error or the 15-minute limit; locks `codex.lock` and
   `codex-waiter.lock`). `Stop` does not fire on rate-limit

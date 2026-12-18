@@ -10,7 +10,7 @@ import type { Tool } from "./types.ts";
  */
 export const COLLECTOR_VERSIONS: Record<Tool, number> = {
   "claude-code": 4,
-  codex: 3,
+  codex: 4,
   cursor: 2,
   antigravity: 5,
   opencode: 2,
