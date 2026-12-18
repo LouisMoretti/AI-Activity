@@ -150,7 +150,7 @@ folders), as the sections below describe:
   to your other hooks. Another status line already set is left alone: the
   tokens are still sent, the quotas are not (`AI_ACTIVITY_FORCE=1` replaces
   it: Claude Code runs only one). Restart Claude Code.
-- Codex: `~/.codex/ai-activity-codex.py` and its three hooks in
+- Codex: `~/.codex/ai-activity-codex.py` and its four hooks in
   `~/.codex/hooks.json`, next to your other hooks. Review them once with
   `/hooks`.
 - Cursor: `~/.cursor/hooks/ai-activity-cursor.py` and `afterAgentResponse`

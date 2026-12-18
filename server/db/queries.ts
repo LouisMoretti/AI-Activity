@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type {
-  Account, ActivityDay, AdminOverview, AdminUser, Profile, Breakdown, BreakdownRow, DeletedAccount, DeletedActivity, Device, LeaderboardEntry,
+  Account, ActivityDay, AdminOverview, AdminUser, Profile, Breakdown, BreakdownRow, DeletedAccount, DeletedActivity, Device,
   LeaderboardResponse, PreviewSeedConfig, Quota, Session, UnpricedModel, ProfilePanel, PanelRow, HourBucket, RankResponse,
 } from "../../shared/types.ts";
 import { COLLECTOR_VERSIONS } from "../../shared/collectors.ts";
@@ -8,7 +8,7 @@ import {
   addGroup, emptyValue, explainPrice, groupTokens, longContextThresholds, PRICE_BOUNDARIES,
   type ApiValue, type Catalog, type PriceGroup,
 } from "../../shared/pricing.ts";
-import { BREAKDOWN_DISPLAY_ROWS, DEFAULT_ROWS, PANEL_OPTIONS, TOOLS, WIDGETS, copyRows, type LeaderboardRank } from "../../shared/types.ts";
+import { BREAKDOWN_DISPLAY_ROWS, DEFAULT_ROWS, PANEL_OPTIONS, QUOTA_TOOLS, TOOLS, WIDGETS, copyRows, type LeaderboardRank } from "../../shared/types.ts";
 import { nowSec, type DB } from "./schema.ts";
 import { DEFAULT_PREVIEW_SEED, parsePreviewSeed } from "../lib/preview-seed.ts";
 
@@ -84,7 +84,7 @@ export interface UserRow {
 }
 
 const panelIds = new Set<string>([...TOOLS, ...WIDGETS]);
-const quotaTools = new Set<string>(["claude-code", "codex", "antigravity"]);
+const quotaTools = new Set<string>(QUOTA_TOOLS);
 const rowRatios = new Set<string>(["full", "half", "wide-left", "wide-right", "thirds"]);
 
 /** One public panel: a known tool or widget, with the quota view only where one exists. */
@@ -190,10 +190,6 @@ export function findUserByUsername(db: DB, username: string): UserRow | null {
     ?? null;
 }
 
-export function listUsers(db: DB): UserRow[] {
-  return db.prepare("SELECT * FROM users ORDER BY id").all() as UserRow[];
-}
-
 /** Accounts that can sign in, i.e. whose profile page exists. */
 export function listProfiles(db: DB): Profile[] {
   return (db
@@ -226,11 +222,6 @@ export function setGithubProfile(
 
 export function setUsername(db: DB, userId: number, username: string): void {
   db.prepare("UPDATE users SET username = ? WHERE id = ?").run(username, userId);
-}
-
-/** Links an account to a GitHub account; the id must not be linked elsewhere (unique index). */
-export function setGithubId(db: DB, userId: number, githubId: number): void {
-  db.prepare("UPDATE users SET github_id = ? WHERE id = ?").run(githubId, userId);
 }
 
 export function setUserAdmin(db: DB, userId: number, isAdmin: boolean): void {

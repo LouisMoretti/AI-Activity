@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
   import { cubicOut } from "svelte/easing";
-  import { PANEL_OPTIONS, TOOLS, ratioFor,
+  import { PANEL_OPTIONS, QUOTA_TOOLS, TOOLS, ratioFor,
     type PanelId, type PanelView, type PanelRow, type ProfilePanel, type RowRatio, type Tool, type Widget } from "../../../shared/types.ts";
   import { api } from "../lib/api.ts";
   import { toolName, TOOL_META, type DashboardVM } from "../lib/view-model.ts";
@@ -23,7 +23,7 @@
     "best-day": "Best day", leaderboard: "Leaderboard · 7 days",
   };
   const isTool = (id: PanelId): id is Tool => (TOOLS as readonly string[]).includes(id);
-  const canSwitchView = (id: PanelId) => ["claude-code", "codex", "antigravity"].includes(id);
+  const canSwitchView = (id: PanelId) => (QUOTA_TOOLS as readonly string[]).includes(id);
   const nameOf = (id: PanelId) => isTool(id) ? toolName(id) : labels[id as Widget];
   const optionName = (option: { id: PanelId; view?: PanelView }) =>
     `${nameOf(option.id)}${canSwitchView(option.id) ? option.view === "activity" ? " · Details" : " · Quotas" : ""}`;

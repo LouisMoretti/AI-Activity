@@ -184,7 +184,6 @@ const FILE = parsePricingFile(PRICING_FILE);
 
 /** Changes with every edit of the priority file (shown next to the values). */
 export const PRICING_VERSION = FILE.version;
-export const PRICING_CURRENCY = FILE.currency;
 export const PRICES: PriceEntry[] = FILE.prices;
 export const PRICE_ALIASES: PriceAlias[] = FILE.aliases;
 

@@ -605,7 +605,7 @@ function withDb(srv, fn) {
 const ageSessions = (srv, id, sec) => withDb(srv, (db) =>
   db.prepare("UPDATE viewer_sessions SET created_at = ? WHERE user_id = ?").run(Math.floor(Date.now() / 1000) - sec, id));
 
-describe("locked server (first account made from the CLI)", () => {
+describe("server with an account, no browser signed in", () => {
   let srv;
   before(async () => { srv = await startServer({ signedIn: false }); });
   after(() => srv.stop());

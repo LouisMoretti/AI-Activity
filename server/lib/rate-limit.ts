@@ -12,8 +12,9 @@ import type { Context, MiddlewareHandler } from "hono";
  *   - rows written (stored or updated). The burst allows 100,000 rows for
  *     a history import; past it, a batch that would write is rolled back
  *     (its quotas and context are still kept) until the budget refills;
- * - public reads, per client: a profile polls 9 routes every 5 s
- *   (108/min); 300 with 5/s leaves room for two tabs behind one address;
+ * - public reads, per client: with the default layout a profile polls seven
+ *   routes every 5 s (84/min; fifteen with every panel shown); 300 with 5/s
+ *   leaves room for two default tabs behind one address;
  * - signed-in routes (friends, devices, account, users, admin), per user;
  * - starting a GitHub sign-in, per client: 60, then one every 2 s, so
  *   visitors sharing one address (IPv6 behind Caddy, issue #102) still
@@ -30,7 +31,7 @@ export const LIMITS = {
   sessionRequests: { capacity: 120, perSec: 1 },
   oauth: { capacity: 60, perSec: 0.5 },
   analytics: { capacity: 60, perSec: 0.5 },
-  /** Live (not revoked) devices per account, from Settings; the CLI is not capped. */
+  /** Live (not revoked) devices per account, created in Settings → Devices. */
   devicesPerAccount: 20,
 };
 
