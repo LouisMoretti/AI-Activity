@@ -17,7 +17,7 @@
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.1",
     "@fontsource-variable/geist-mono": "^5.3.1",
-    "@hono/node-server": "^2.1.11",
+    "@hono/node-server": "^2.1.13",
     "better-sqlite3": "^13.2.0",
     "hono": "^5.0.3"
   },
@@ -32,12 +32,12 @@
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@types/better-sqlite3": "^9.6.0",
-    "@types/node": "^26.6.11",
+    "@types/node": "^26.6.12",
     "playwright": "^1.63.0",
-    "svelte": "^5.60.2",
-    "svelte-check": "^4.7.9",
+    "svelte": "^5.61.1",
+    "svelte-check": "^4.8.1",
     "typescript": "^6.0.3",
     "typescript-7": "npm:typescript@^7.0.2",
-    "vite": "^8.4.2"
+    "vite": "^8.4.4"
   }
 }
