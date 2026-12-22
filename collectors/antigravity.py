@@ -64,6 +64,7 @@ if __name__ == "__main__" and ("--hook" in sys.argv or "--post-invocation" in sy
     hook()
     sys.exit(0)
 
+import base64
 import contextlib
 import datetime
 import errno
@@ -74,6 +75,7 @@ import shutil
 import sqlite3
 import time
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -81,7 +83,7 @@ from email.utils import parsedate_to_datetime
 
 # Bump on every change to this file, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 6
+VERSION = 7
 COLLECTOR = {"name": "antigravity", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
@@ -161,13 +163,19 @@ def text(obj, key):
     return value if value.strip() else None
 
 
+class FutureStamp(ValueError):
+    """A date ahead of this clock: the one failure that time alone can fix."""
+
+
 def stamp(obj):
     seconds = scalar(obj, 1, 0)
     nanos = scalar(obj, 2, 0, 0)
     if seconds is None:
         return None
-    if not 0 < seconds <= time.time() + 300 or not 0 <= nanos < 1000000000:
+    if not 0 < seconds or not 0 <= nanos < 1000000000:
         raise ValueError("invalid metadata timestamp")
+    if seconds > time.time() + 300:
+        raise FutureStamp("metadata timestamp in the future")
     return seconds
 
 
@@ -266,13 +274,26 @@ def schema(db, table, columns):
     return True
 
 
+MAX_STEP_FILTER = 20  # above this many step ids, decoding every row is cheaper than searching it
+
+
+def mentions(blobs, steps):
+    """The blobs that can hold one of these step ids: those containing its
+    bytes (a substring search, far cheaper than decoding the protobuf). It
+    may let others through, never drops one that holds the id."""
+    needles = [step.encode() for step in steps]
+    if len(needles) > MAX_STEP_FILTER:
+        return blobs
+    return (b for b in blobs if isinstance(b, bytes) and any(n in b for n in needles))
+
+
 def step_times(db, wanted):
     """Dates of generations without their own: their step's, if unique."""
     if not wanted or not schema(db, "steps", ("idx", "metadata")):
         return {}
     times = {key: set() for key in wanted}
     rows = db.execute("SELECT CASE WHEN length(metadata) <= ? THEN metadata END FROM steps", (MAX_BLOB,))
-    for (blob,) in rows:
+    for blob in mentions((blob for (blob,) in rows), {step for step, _ in wanted}):
         try:
             meta = fields(blob)
             key = (text(meta, 12), text(message(meta, 9), 7))
@@ -285,37 +306,115 @@ def step_times(db, wanted):
     return {key: next(iter(v)) for key, v in times.items() if len(v) == 1}
 
 
-def read_database(path):
-    """Read every generation of one conversation from a consistent snapshot."""
-    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+DIGEST = 9  # bytes per settled row: 72 bits, 12 base64 characters
+
+
+def row_digest(blob):
+    return hashlib.blake2b(blob, digest_size=DIGEST).digest()
+
+
+def load_digests(value):
+    """The settled rows of a checkpoint; malformed: none, so every row is read again."""
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (TypeError, ValueError):
+        return frozenset()
+    return frozenset(raw[i:i + DIGEST] for i in range(0, len(raw), DIGEST)) if len(raw) % DIGEST == 0 else frozenset()
+
+
+BUSY_WAIT = 5  # seconds one pass spends waiting for busy databases, all together
+
+
+def begin(db, budget):
+    """Open the read snapshot. A database locked by a writer is waited for,
+    but only for what is left of the pass's budget; once it is spent, a busy
+    database fails at once. Only the waiting counts, never the reading."""
+    first = "SELECT 1 FROM sqlite_master LIMIT 1"  # BEGIN alone takes no lock
+    db.execute("BEGIN")
+    try:
+        db.execute(first).fetchone()
+        return
+    except sqlite3.OperationalError as error:
+        if not transient(error) or budget["busy"] <= 0:
+            raise
+    started = time.monotonic()
+    try:
+        db.execute("PRAGMA busy_timeout = %d" % max(1, int(budget["busy"] * 1000)))
+        db.execute(first).fetchone()
+    finally:
+        budget["busy"] -= time.monotonic() - started
+
+
+def read_database(path, known=frozenset(), budget=None):
+    """Read the generations of one conversation from a consistent snapshot.
+
+    `known` holds the digests of rows an earlier pass settled: these are not
+    parsed again. A digest covers the row's whole content, so a row rewritten
+    in place is read like a new one, wherever it is in the table. Returns the
+    dated rows, how many are unavailable, and the digests settled once these
+    rows are accepted.
+
+    A row is settled when no later change elsewhere can make it count: it was
+    accepted, it has no usage, or it can never be read. A row without a date
+    is not: its step may still come.
+    """
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)
     try:
         db.execute("PRAGMA query_only = ON")
-        db.execute("BEGIN")
+        begin(db, budget or {"busy": BUSY_WAIT})
         if not schema(db, "gen_metadata", ("idx", "data")):
-            return [], 0
+            return [], 0, []
         rows, skipped, uses = [], 0, {}
-        blobs = db.execute("SELECT CASE WHEN length(data) <= ? THEN data END FROM gen_metadata", (MAX_BLOB,))
-        for (blob,) in blobs:
-            try:
-                row = parse(blob)
-            except (ValueError, UnicodeError):
-                skipped += 1
-                continue
+        settled = {}  # digests, in row order
+        unchanged = False
+        generations = "SELECT CASE WHEN length(data) <= ? THEN data END FROM gen_metadata"
+
+        def used(row):
             valid = row["response_id"] and ID.fullmatch(row["response_id"])
             if valid:
                 uses.setdefault((row["step"], row["bot"]), set()).add(row["response_id"])
+            return valid
+
+        for (blob,) in db.execute(generations, (MAX_BLOB,)):
+            if not isinstance(blob, bytes):  # over the limit, or not a blob
+                skipped += 1
+                continue
+            digest = row_digest(blob)
+            if digest in known:
+                settled[digest] = unchanged = True
+                continue
+            try:
+                row = parse(blob)
+            except FutureStamp:
+                skipped += 1
+                continue
+            except (ValueError, UnicodeError):
+                skipped += 1
+                settled[digest] = True
+                continue
+            valid = used(row)
             if not any(row["usage"].values()):
+                settled[digest] = True
                 continue
             if not valid:
                 skipped += 1
+                settled[digest] = True
                 continue
+            row["digest"] = digest
             rows.append(row)
         # A step/bot key shared by two responses cannot tell which one a
-        # step's timestamp belongs to: those stay undated (skipped). Legacy
-        # rows still need their bot id; CLI 1.2.12 rows dated via request_id
-        # use the key (step, None), matching steps rows without a usage id.
-        # Req-only steps observed in real 1.2.12 databases carry no 9.7, but
-        # cover (step, request_id) too in case a variant stores it there.
+        # step's timestamp belongs to: those stay undated (skipped). The other
+        # response may be in a row not parsed above: look its step up there.
+        undated = {r["step"] for r in rows if r["occurred_at"] is None and r["step"]}
+        if undated and unchanged:
+            for blob in mentions((blob for (blob,) in db.execute(generations, (MAX_BLOB,))), undated):
+                with contextlib.suppress(ValueError, UnicodeError):
+                    if row_digest(blob) in known:
+                        used(parse(blob))
+        # Legacy rows still need their bot id; CLI 1.2.12 rows dated via
+        # request_id use the key (step, None), matching steps rows without a
+        # usage id. Req-only steps observed in real 1.2.12 databases carry no
+        # 9.7, but cover (step, request_id) too in case a variant stores it there.
         wanted = set()
         for r in rows:
             if r["occurred_at"] is not None or not r["step"]:
@@ -336,13 +435,14 @@ def read_database(path):
             if when is None:
                 skipped += 1
                 continue
+            settled[row["digest"]] = True
             # Never substitute a hook's current model for historical model IDs.
             model = None if row["model"] == "gemini-default" else row["model"]
             offset = datetime.datetime.fromtimestamp(when).astimezone().utcoffset()
             out.append({"response_id": row["response_id"], "session_id": path.stem,
                         "model": model, "occurred_at": when,
                         "utc_offset_min": int(offset.total_seconds() // 60), "usage": row["usage"]})
-        return out, skipped
+        return out, skipped, list(settled)
     finally:
         db.close()
 
@@ -398,8 +498,12 @@ def locked(path, wait=True):
 
 
 def save_state(path, state):
+    text = json.dumps(state)
+    with contextlib.suppress(OSError, ValueError):
+        if path.read_text() == text:
+            return  # an idle pass changes nothing
     temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(state))
+    temp.write_text(text)
     os.replace(temp, path)
 
 
@@ -618,45 +722,163 @@ _opener = None
 
 def opener():
     # build_opener() loads the system CA certificates (about 30 ms of CPU and a
-    # 200+ KB read, even for an http URL) and each upload is one request per
-    # database: build it once per process (issue #244).
+    # 200+ KB read, even for an http URL): build it once per process (issue #244).
     global _opener
     if _opener is None:
         _opener = urllib.request.build_opener(NoRedirect)
     return _opener
 
 
-def upload(payload, state, retry_key):
-    """POST one batch; HTTP 429/503 store the server's Retry-After in state[retry_key]."""
+# One request stays below the server's 256 KB body limit. A response takes about
+# 200 bytes, so 100,000 of them fit in the server's burst of 300 requests.
+MAX_BATCH_ROWS = 1000
+MAX_BATCH_BYTES = 200 * 1024
+
+
+SOCKET_TIMEOUT = 30  # seconds without any progress on the connection
+UPLOAD_DEADLINE = 60  # seconds for one whole request, name lookup to last byte
+
+
+def post(request):
+    """Send one request within UPLOAD_DEADLINE. Returns the body, the HTTP
+    error answer (or None) and, for a 426, that answer's body.
+
+    The socket timeout restarts at every byte received and does not cover the
+    name lookup, so a server answering a byte at a time could hold the
+    collection lock for ever. The exchange runs in a thread that is given up
+    at the deadline: that ends the pass, and the process with it. Should the
+    server accept the request after all, the next run's replay changes nothing.
+    """
+    done = {}
+
+    def exchange():
+        try:
+            try:
+                with opener().open(request, timeout=SOCKET_TIMEOUT) as response:
+                    done["answer"] = response.read(MAX_BLOB + 1), None, b""
+            except urllib.error.HTTPError as error:
+                hint = b""
+                try:
+                    if error.code == 426:
+                        with contextlib.suppress(OSError):
+                            hint = error.read(1 << 16)
+                finally:
+                    error.close()
+                done["answer"] = b"", error, hint
+        except Exception as error:
+            done["failure"] = error
+
+    thread = threading.Thread(target=exchange, daemon=True)
+    thread.start()
+    thread.join(UPLOAD_DEADLINE)
+    if "failure" in done:
+        raise done["failure"]
+    if "answer" not in done:
+        raise TimeoutError("no complete answer within %d seconds" % UPLOAD_DEADLINE)
+    return done["answer"]
+
+
+def upload(payload):
+    """POST one batch; raises unless the server accepted all of it."""
     request = urllib.request.Request(SERVER.rstrip("/") + "/api/ingest/antigravity",
         data=json.dumps(dict(payload, collector=COLLECTOR)).encode(),
         headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
-    try:
-        with opener().open(request, timeout=30) as response:
-            result = json.loads(response.read(MAX_BLOB + 1))
-    except urllib.error.HTTPError as error:
+    body, error, hint = post(request)
+    if error is not None:
         if error.code == 426:  # too old for this server: nothing is accepted until updated
-            try:
-                report_update(json.loads(error.read(1 << 16)))
-            except ValueError:
-                pass
-        error.close()
-        if error.code in (429, 503):
-            header = str(error.headers.get("Retry-After", "")).strip()
-            try:
-                if header.isdigit():
-                    delay = float(header)
-                else:
-                    delay = parsedate_to_datetime(header).timestamp() - time.time()
-            except (ValueError, TypeError, OverflowError):
-                delay = 60
-            state[retry_key] = int(time.time() + min(86400, max(1, delay)))
-        raise
+            with contextlib.suppress(ValueError):
+                report_update(json.loads(hint))
+        raise error
+    result = json.loads(body)
     if not isinstance(result, dict) or result.get("ok") is not True \
             or result.get("messages") != len(payload["messages"]):
         raise ValueError("server did not accept every metadata entry")
-    state.pop(retry_key, None)
     report_update(result)
+
+
+RETRY_MIN = 30  # seconds without token uploads after a first failure, doubled by each one in a row
+RETRY_MAX = 900
+RETRY_AFTER_MAX = 86400  # a longer Retry-After from the server counts as this
+
+
+def retry_after(error):
+    """The seconds an HTTP refusal asks to wait (Retry-After: seconds or a
+    date), at most RETRY_AFTER_MAX; None without a valid one."""
+    headers = getattr(error, "headers", None)
+    value = str(headers.get("Retry-After", "") if headers else "").strip()
+    try:
+        delay = float(value) if value.isdigit() else parsedate_to_datetime(value).timestamp() - time.time()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+    return max(0, min(RETRY_AFTER_MAX, delay))
+
+
+def back_off(state, error):
+    """Note a failed token upload in this target's state: until when runs stop
+    before reading any database."""
+    retry = state.get("retry")
+    failures = retry.get("failures") if isinstance(retry, dict) else 0
+    failures = min(failures, 10) if type(failures) is int and failures > 0 else 0
+    now = time.time()
+    delay = max(min(RETRY_MAX, RETRY_MIN * 2 ** failures), retry_after(error) or 0)
+    state["retry"] = {"failures": failures + 1, "failed_at": now, "retry_at": now + delay}
+
+
+def backing_off(state):
+    """Seconds left of this target's back-off, 0 if none. One that cannot be
+    right is ignored: a failure in the future (the clock moved back), or a wait
+    longer than any this collector sets."""
+    retry = state.get("retry")
+    if not isinstance(retry, dict):
+        return 0
+    failed, until, now = retry.get("failed_at"), retry.get("retry_at"), time.time()
+    if type(failed) not in (int, float) or type(until) not in (int, float):
+        return 0
+    return until - now if failed <= now < until <= now + RETRY_AFTER_MAX else 0
+
+
+class Uploads:
+    """Pending responses of any number of databases, sent in shared requests.
+
+    A database's stamp and row digests are recorded by the request that holds
+    its last pending response, so only once all of them were accepted. The
+    responses accepted before that are recorded one by one ("sent"), as a
+    refusal midway must not send them again.
+    """
+
+    def __init__(self, state):
+        self.state = state
+        self.queue = []  # (checkpoint entry, row, what to record in the entry with it)
+        self.size = 0
+        self.accepted = False
+        self.refused = False
+
+    def add(self, entry, rows, done):
+        if not rows:
+            entry.update(done)
+        for i, row in enumerate(rows, 1):
+            size = len(json.dumps(row)) + 2  # ASCII, plus the separator
+            if self.queue and (len(self.queue) >= MAX_BATCH_ROWS or self.size + size > MAX_BATCH_BYTES):
+                self.flush()
+            self.queue.append((entry, row, done if i == len(rows) else None))
+            self.size += size
+
+    def flush(self):
+        if not self.queue:
+            return
+        self.refused = True  # until accepted: whatever goes wrong ends the pass
+        try:
+            upload({"messages": [row for _, row, _ in self.queue]})
+        except Exception as error:
+            back_off(self.state, error)
+            raise
+        self.state.pop("retry", None)
+        self.refused, self.accepted = False, True
+        for entry, row, done in self.queue:
+            entry["sent"][row["response_id"]] = row["usage"]["output_tokens"]
+            if done:
+                entry.update(done)
+        self.queue, self.size = [], 0
 
 
 def report_update(answer):
@@ -676,11 +898,6 @@ def report_update(answer):
             path.unlink()
 
 
-def deferred(state, key):
-    retry = state.get(key, 0)
-    return type(retry) in (int, float) and time.time() < retry <= time.time() + 86400
-
-
 def transient(error):
     """Busy/locked SQLite clears up; any other failure only changes with the file."""
     text = str(error).lower()
@@ -690,13 +907,20 @@ def transient(error):
 def collect_tokens(state_path):
     """Upload new or grown responses of changed databases; True if one was busy."""
     stored, state, can_save = for_target(load_state(state_path))
-    # A new target is only saved once this run achieved something.
-    if deferred(state, "upload_retry_at"):
-        raise RuntimeError("upload retry deferred by server")
+    # A new target is only saved once this run achieved something, or failed to upload.
+    state.pop("upload_retry_at", None)  # up to v6: only a 429 or 503 was noted, without its time
+    wait = backing_off(state)
+    if wait:
+        print("ai-activity antigravity: the last upload failed; next try in %d s (nothing is lost)"
+              % (wait + 1), file=sys.stderr)
+        raise RuntimeError("backing off after a failed upload")
     sources = [(hashlib.sha256(str(p.resolve()).encode()).hexdigest(), p) for p in databases()]
     # hashed path -> {"stamp": stamp once all of it was accepted,
     #                 "sent": {response id: output tokens accepted},
-    #                 "version": collector VERSION that wrote the stamp}.
+    #                 "rows": digests of the rows settled by then (base64),
+    #                 "version": collector VERSION that wrote stamp and rows}.
+    # A changed database is read again, but only rows without a digest in
+    # "rows" (new, rewritten in place, or still undated) are parsed.
     # A parser upgrade re-reads every database once: rows an older collector
     # skipped as unavailable may be supported now. The sent map still prevents
     # re-uploads (only new or grown responses are pending).
@@ -706,16 +930,22 @@ def collect_tokens(state_path):
                               and isinstance(files[name].get("sent"), dict)
                               and all(type(n) is int for n in files[name]["sent"].values())}
     failed = False
-    try:
+    uploads = Uploads(state)
+    budget = {"busy": BUSY_WAIT}
+
+    def scan():
+        nonlocal failed
         for name, path in sources:
             # A stamp taken before the read and stored once all of it was
             # accepted: a write during the read makes the next run read again.
             before = file_stamp(path)
             entry = files.setdefault(name, {"sent": {}})
-            if entry.get("stamp") == before and entry.get("version", 0) == VERSION:
+            current = entry.get("version", 0) == VERSION
+            if entry.get("stamp") == before and current:
                 continue
+            known = load_digests(entry.get("rows")) if current else frozenset()
             try:
-                entries, skipped = read_database(path)
+                entries, skipped, settled = read_database(path, known, budget)
             except (sqlite3.DatabaseError, ValueError, UnicodeError) as error:
                 if transient(error):
                     print("ai-activity antigravity: conversation database busy; retry on next run",
@@ -724,6 +954,8 @@ def collect_tokens(state_path):
                 else:
                     print("ai-activity antigravity: unsupported or unreadable conversation database skipped "
                           "until it changes", file=sys.stderr)
+                    if not current:
+                        entry.pop("rows", None)  # another version's digests
                     entry.update(stamp=before, version=VERSION)
                 continue
             if skipped:
@@ -743,17 +975,26 @@ def collect_tokens(state_path):
             sent = entry["sent"]
             pending = [row for _, row in best.values()
                        if row["usage"]["output_tokens"] > sent.get(row["response_id"], -1)]
-            for i in range(0, len(pending), 200):
-                # Network/HTTP/acceptance errors end the pass; what this
-                # batch holds is sent again next run.
-                batch = pending[i:i + 200]
-                upload({"messages": batch}, state, "upload_retry_at")
-                can_save = True
-                sent.update((row["response_id"], row["usage"]["output_tokens"]) for row in batch)
-            # Every response now in the database was accepted; forget removed ones.
-            entry.update(stamp=before, sent={rid: sent[rid] for rid in best}, version=VERSION)
+            # A full read forgets the responses that are gone; otherwise the
+            # rows not parsed keep theirs.
+            if not known:
+                entry["sent"] = {rid: sent[rid] for rid in best if rid in sent}
+            # Network/HTTP/acceptance errors end the pass; what was not
+            # accepted is sent again next run.
+            uploads.add(entry, pending, {"stamp": before, "version": VERSION,
+                                         "rows": base64.b64encode(b"".join(settled)).decode()})
+
+    try:
+        try:
+            scan()
+        except Exception:
+            # One unreadable source must not hold back what the others had pending.
+            if not uploads.refused:
+                uploads.flush()
+            raise
+        uploads.flush()
     finally:
-        if can_save or "upload_retry_at" in state:
+        if can_save or uploads.accepted or "retry" in state:
             save_state(state_path, stored)
     return failed
 
@@ -764,14 +1005,22 @@ def collect_quotas(state_path):
     tried = state.get("tried_at", 0)
     if type(tried) not in (int, float) or not 0 <= tried <= time.time():
         tried = 0
-    if deferred(state, "retry_at") or time.time() - tried < (300 if state.get("failed") else 60):
+    retry = state.get("retry_at", 0)
+    deferred = type(retry) in (int, float) and time.time() < retry <= time.time() + RETRY_AFTER_MAX
+    if deferred or time.time() - tried < (300 if state.get("failed") else 60):
         return
     state.update(tried_at=int(time.time()), failed=True)
     save_state(state_path, state)  # a killed probe keeps its throttle
     try:
         for report in read_quotas():
-            upload(report, state, "retry_at")
+            upload(report)
+            state.pop("retry_at", None)
         state["failed"] = False
+    except urllib.error.HTTPError as error:
+        if error.code in (429, 503):
+            delay = retry_after(error)
+            state["retry_at"] = int(time.time() + max(1, 60 if delay is None else delay))
+        raise
     except QuotaUnavailable as error:
         print("ai-activity antigravity: quota report unavailable (%s); usage collection continues" % error,
               file=sys.stderr)

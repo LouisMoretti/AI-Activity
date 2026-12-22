@@ -9,6 +9,7 @@ import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import http from "node:http";
+import net from "node:net";
 import { createHash } from "node:crypto";
 import { startServer, req, newDevice, isLocked, collectorTarget, targetOffsets } from "./helpers.js";
 
@@ -145,10 +146,10 @@ describe("Antigravity collector", () => {
 
   test("failed uploads retain checkpoints; next run sends backlog", async () => {
     put(3, generation("response3"));
-    const prior = fs.readFileSync(statePath(), "utf8");
+    const prior = targetOffsets(statePath(), srv.base, key);
     const badKey = { ...env, AI_ACTIVITY_KEY: "ak_invalid" };
     assert.equal((await run(badKey)).code, 1);
-    assert.equal(fs.readFileSync(statePath(), "utf8"), prior);
+    assert.deepEqual(targetOffsets(statePath(), srv.base, key), prior, "and the failure holds back its own target only");
     assert.equal((await run(env)).code, 0); assert.equal((await summary()).events, 3);
   });
 
@@ -620,7 +621,7 @@ describe("Antigravity quota reports", () => {
       const before = Date.now() / 1000;
       assert.equal((await run(local)).code, 1, "a refused quota upload is reported");
       assert.deepEqual(bodies.map(b => b.messages.length), [1, 0]);
-      assert.equal(targetOffsets(path.join(cache, "antigravity.json"), local.AI_ACTIVITY_URL, "test-key").upload_retry_at, undefined);
+      assert.equal(targetOffsets(path.join(cache, "antigravity.json"), local.AI_ACTIVITY_URL, "test-key").retry, undefined);
       const retry = JSON.parse(fs.readFileSync(path.join(cache, "antigravity-quota.json"), "utf8")).retry_at - before;
       assert.ok(retry > 3597 && retry <= 3603, String(retry));
       db.prepare("INSERT INTO gen_metadata VALUES (2, ?)").run(generation("t2"));
@@ -741,15 +742,17 @@ async function scanFixture() {
   const add = (name, records, steps = []) => {
     const db = new Database(path.join(dir, name + ".db"));
     db.exec("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)");
-    for (const [i, blob] of records.entries()) db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(i + 1, blob);
-    for (const [i, blob] of steps.entries()) db.prepare("INSERT INTO steps VALUES (?, ?)").run(i + 1, blob);
+    db.transaction(() => {
+      for (const [i, blob] of records.entries()) db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(i + 1, blob);
+      for (const [i, blob] of steps.entries()) db.prepare("INSERT INTO steps VALUES (?, ?)").run(i + 1, blob);
+    })();
     db.close();
   };
   const statePath = path.join(home, ".cache", "ai-activity", "antigravity.json");
   /** This target's checkpoints; the whole file (raw); replacing the file. */
   const state = () => targetOffsets(statePath, env.AI_ACTIVITY_URL, env.AI_ACTIVITY_KEY);
   const raw = () => fs.readFileSync(statePath, "utf8");
-  const writeFile = (value) => fs.writeFileSync(statePath, JSON.stringify(value));
+  const writeFile = (value) => { fs.mkdirSync(path.dirname(statePath), { recursive: true }); fs.writeFileSync(statePath, JSON.stringify(value)); };
   const writeState = (value) => writeFile({ targets: { [collectorTarget(env.AI_ACTIVITY_URL, env.AI_ACTIVITY_KEY)]: value } });
   const collect = async (setup = "") => {
     const script = path.join(home, "scan-test.py");
@@ -757,7 +760,13 @@ async function scanFixture() {
       setup + "try:\n m.collect()\nexcept Exception:\n import traceback\n traceback.print_exc()\n raise SystemExit(1)\n");
     return run(env, [], "", null, script);
   };
-  return { add, state, raw, writeFile, writeState, env, collect, accepted, batches, dir, home, refuse: value => refuse = value,
+  /** Ends the back-off after a failed upload, as time would; its count of failures stays. */
+  const expire = () => {
+    const v = state();
+    assert.ok(v.retry, "backing off");
+    writeState({ ...v, retry: { ...v.retry, failed_at: v.retry.failed_at - 90000, retry_at: v.retry.retry_at - 90000 } });
+  };
+  return { add, state, raw, expire, writeFile, writeState, env, collect, accepted, batches, dir, home, refuse: value => refuse = value,
     close: async () => { await new Promise(resolve => proxy.close(resolve)); fs.rmSync(home, { recursive: true, force: true }); } };
 }
 
@@ -769,7 +778,7 @@ test("large step tables are streamed and date generations without their own time
         Buffer.concat([bytes(1, stamp(WHEN + 60)), bytes(12, "unique"), bytes(9, bytes(7, "unique"))])]);
     f.refuse(true); assert.equal((await f.collect()).code, 1);
     assert.equal(f.accepted.size, 0);
-    f.refuse(false); assert.equal((await f.collect()).code, 0);
+    f.refuse(false); f.expire(); assert.equal((await f.collect()).code, 0);
     assert.equal(f.accepted.size, 2);
     assert.equal(f.accepted.get("large:matched").occurred_at, WHEN + 60);
     const calls = f.batches.length;
@@ -991,7 +1000,7 @@ test("writes during a read cannot certify an unchanged snapshot", async () => {
   const f = await scanFixture();
   try {
     f.add("racing", [generation("first")]);
-    const setup = `original = m.read_database\ndef racing(path):\n result = original(path)\n import sqlite3\n with sqlite3.connect(path) as db:\n  db.execute('INSERT INTO gen_metadata VALUES (2, ?)', (bytes.fromhex('${generation("second").toString("hex")}'),))\n return result\nm.read_database = racing\n`;
+    const setup = `original = m.read_database\ndef racing(*args):\n result = original(*args)\n import sqlite3\n with sqlite3.connect(args[0]) as db:\n  db.execute('INSERT INTO gen_metadata VALUES (2, ?)', (bytes.fromhex('${generation("second").toString("hex")}'),))\n return result\nm.read_database = racing\n`;
     assert.equal((await f.collect(setup)).code, 0);
     assert.equal(f.accepted.size, 1);
     assert.equal((await f.collect()).code, 0);
@@ -1028,7 +1037,7 @@ test("first HTTP failure stops sources and quota probing; Retry-After delays ret
   try {
     f.add("first", Array.from({ length: 250 }, (_, i) => generation(`response${i}`)));
     f.add("second", [generation("other")]);
-    const setup = `import urllib.error\nimport urllib.request\nopen_original = urllib.request.OpenerDirector.open\ncalls = 0\ndef fail_second(self, *args, **kwargs):\n global calls\n calls += 1\n if calls == 2:\n  raise urllib.error.HTTPError('redacted', 429, 'limited', {'Retry-After': '120'}, None)\n return open_original(self, *args, **kwargs)\nurllib.request.OpenerDirector.open = fail_second\nm.os.environ['AI_ACTIVITY_ANTIGRAVITY_QUOTAS'] = '1'\nm.read_quotas = lambda: (_ for _ in ()).throw(AssertionError('quota probe after upload failure'))\n`;
+    const setup = `m.MAX_BATCH_ROWS = 200\nimport urllib.error\nimport urllib.request\nopen_original = urllib.request.OpenerDirector.open\ncalls = 0\ndef fail_second(self, *args, **kwargs):\n global calls\n calls += 1\n if calls == 2:\n  raise urllib.error.HTTPError('redacted', 429, 'limited', {'Retry-After': '120'}, None)\n return open_original(self, *args, **kwargs)\nurllib.request.OpenerDirector.open = fail_second\nm.os.environ['AI_ACTIVITY_ANTIGRAVITY_QUOTAS'] = '1'\nm.read_quotas = lambda: (_ for _ in ()).throw(AssertionError('quota probe after upload failure'))\n`;
     assert.equal((await f.collect(setup)).code, 1);
     assert.equal(f.accepted.size, 200);
     assert.equal(f.batches.length, 1);
@@ -1054,21 +1063,100 @@ test("Windows detach requests console/group/job independence and falls back only
 });
 
 
-test("HTTP-date retry delays and malformed Retry-After use bounded persistent backoff", async () => {
+const FAIL_OPEN = (error) => `import urllib.request, urllib.error\ndef fail(*args, **kwargs):\n raise ${error}\nurllib.request.OpenerDirector.open = fail\n`;
+const NO_READ = "m.read_database = lambda *args: (_ for _ in ()).throw(AssertionError('read during the back-off'))\nm.databases = m.read_database\n";
+
+test("a longer Retry-After wins over the back-off, a shorter, past or malformed one does not", async () => {
   const f = await scanFixture();
   try {
     f.add("retrydate", [generation("one")]);
-    for (const [header, seconds] of [[new Date(Date.now() + 120000).toUTCString(), 120], ["nonsense", 60], ["999999999", 86400]]) {
-      const setup = `import urllib.request, urllib.error\ndef fail(*args, **kwargs):\n raise urllib.error.HTTPError('redacted', 503, 'unavailable', {'Retry-After': ${JSON.stringify(header)}}, None)\nurllib.request.OpenerDirector.open = fail\n`;
-      // Expire the previous delay before the next attempt.
-      const stateFile = path.join(f.dir, "..", "..", "..", ".cache", "ai-activity", "antigravity.json");
-      if (fs.existsSync(stateFile)) { const v = f.state(); delete v.upload_retry_at; f.writeState(v); }
-      const before = Date.now() / 1000;
-      assert.equal((await f.collect(setup)).code, 1);
-      const delay = f.state().upload_retry_at - before;
-      assert.ok(delay > seconds - 3 && delay <= seconds + 3, `${header}: ${delay}`);
+    const date = (s) => new Date(Date.now() + s * 1000).toUTCString();
+    for (const [code, headers, seconds] of [[503, { "Retry-After": date(120) }, 120], [429, { "Retry-After": "300" }, 300],
+      [429, { "Retry-After": "999999999" }, 86400], [429, {}, 30], [429, { "Retry-After": "5" }, 30],
+      [503, { "Retry-After": "nonsense" }, 30], [503, { "Retry-After": date(-600) }, 30], [500, {}, 30]]) {
+      f.writeState({});
+      const r = await f.collect(FAIL_OPEN(`urllib.error.HTTPError('redacted', ${code}, 'refused', ${JSON.stringify(headers)}, None)`));
+      assert.equal(r.code, 1);
+      const { failures, failed_at, retry_at } = f.state().retry, delay = retry_at - failed_at;
+      assert.equal(failures, 1);
+      assert.ok(delay > seconds - 15 && delay <= seconds + 1, `${code} ${JSON.stringify(headers)}: ${delay}`);
     }
     assert.equal(f.batches.length, 0);
+  } finally { await f.close(); }
+});
+
+test("any failed upload backs off, twice as long each time up to 15 minutes, and a success clears it", async () => {
+  const f = await scanFixture();
+  try {
+    f.add("a", [generation("one")]);
+    const port = await new Promise(resolve => { const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+    const refused = `m.SERVER = 'http://127.0.0.1:${port}'\n`;
+    const r = await f.collect(refused);
+    assert.equal(r.code, 1); assert.match(r.err, /refused|10061/i);
+    const first = Object.values(JSON.parse(f.raw()).targets)[0].retry;
+    assert.equal(first.failures, 1); assert.ok(Math.abs(first.retry_at - first.failed_at - 30) < 0.01);
+    const held = await f.collect(refused + NO_READ);
+    assert.equal(held.code, 1); assert.match(held.err, /the last upload failed; next try in \d+ s/);
+    assert.doesNotMatch(held.err, /AssertionError/);
+    // Per server and key: this one was never refused. Each kind of failure counts.
+    const failures = ["TimeoutError('timed out')", "urllib.error.HTTPError('x', 500, 'x', {}, None)", "urllib.error.HTTPError('x', 401, 'x', {}, None)",
+      "urllib.error.URLError('offline')", "TimeoutError('timed out')", "urllib.error.HTTPError('x', 502, 'x', {}, None)", "OSError('reset')"];
+    const delays = [];
+    for (const failure of failures) {
+      assert.equal((await f.collect(FAIL_OPEN(failure))).code, 1);
+      const { failed_at, retry_at } = f.state().retry;
+      delays.push(Math.round(retry_at - failed_at));
+      const before = f.raw();
+      assert.match((await f.collect(NO_READ)).err, /next try in/);
+      assert.equal(f.raw(), before, "a held-back run neither counts nor writes");
+      f.expire();
+    }
+    assert.deepEqual(delays, [30, 60, 120, 240, 480, 900, 900]);
+    assert.equal(f.batches.length, 0);
+    assert.equal((await f.collect()).code, 0);
+    assert.deepEqual([...f.accepted.keys()], ["a:one"]); assert.equal(f.state().retry, undefined);
+    f.add("b", [generation("two")]); f.refuse(true);
+    assert.equal((await f.collect()).code, 1); assert.equal(f.state().retry.failures, 1, "the count starts again");
+  } finally { await f.close(); }
+});
+
+test("a corrupt back-off, one from a clock that moved back, or v6's never holds uploads up", async () => {
+  const f = await scanFixture();
+  try {
+    const now = Date.now() / 1000;
+    const bad = [5, "x", [], null, {}, { failures: "x", failed_at: "x", retry_at: "x" }, { failures: 1, failed_at: now, retry_at: null },
+      { failures: 1, failed_at: now + 3600, retry_at: now + 3630 }, { failures: 1, failed_at: now - 5, retry_at: now + 10 * 86400 }];
+    for (const [i, retry] of bad.entries()) {
+      f.add(`c${i}`, [generation("one")]);
+      f.writeState({ ...(i ? f.state() : {}), retry });
+      const r = await f.collect(); assert.equal(r.code, 0, `${JSON.stringify(retry)}: ${r.err}`);
+      assert.equal(f.batches.length, i + 1); assert.equal(f.state().retry, undefined);
+    }
+    // A failure on top of a corrupt count starts from the first delay.
+    f.add("next", [generation("one")]); f.refuse(true);
+    f.writeState({ ...f.state(), retry: { failures: -4, failed_at: 1, retry_at: 2 } });
+    assert.equal((await f.collect()).code, 1); assert.equal(f.state().retry.failures, 1);
+    f.refuse(false);
+    // A v6 checkpoint: read, its own delay dropped, and nothing accepted is sent again.
+    const files = Object.fromEntries(Object.entries(f.state().files).map(([k, { stamp = null, sent }]) => [k, { stamp, sent, version: 6 }]));
+    f.writeState({ files, upload_retry_at: Math.floor(now) + 3600 });
+    f.batches.length = 0;
+    assert.equal((await f.collect()).code, 0);
+    assert.deepEqual(f.batches.map(b => b.map(e => e.session_id)), [["next"]]);
+    assert.ok(!("upload_retry_at" in f.state()));
+  } finally { await f.close(); }
+});
+
+test("a locked or unreadable database is not an upload failure", async () => {
+  const f = await scanFixture();
+  try {
+    f.add("ok", [generation("ok")]); f.add("busy", [generation("busy")]);
+    fs.writeFileSync(path.join(f.dir, "broken.db"), "not a SQLite database");
+    const setup = "import sqlite3\noriginal = m.read_database\ndef read(path, *args):\n if path.stem == 'busy': raise sqlite3.OperationalError('database is locked')\n return original(path, *args)\nm.read_database = read\n";
+    const r = await f.collect(setup);
+    assert.equal(r.code, 1); assert.match(r.err, /busy; retry on next run/); assert.match(r.err, /skipped until it changes/);
+    assert.equal(f.state().retry, undefined);
+    assert.equal((await f.collect()).code, 0); assert.equal(f.accepted.size, 2);
   } finally { await f.close(); }
 });
 
@@ -1080,7 +1168,9 @@ test("network failures and rejected redirects stop the pass without sending a se
       const setup = `import urllib.request, urllib.error\ndef fail(*args, **kwargs):\n raise ${failure}\nurllib.request.OpenerDirector.open = fail\n`;
       const result = await f.collect(setup);
       assert.equal(result.code, 1);
+      assert.doesNotMatch(result.err, /next try in/);
       assert.equal(f.batches.length, 0);
+      f.expire();
     }
   } finally { await f.close(); }
 });
@@ -1129,6 +1219,204 @@ test("a changed conversation re-sends only its new or grown responses", async ()
     assert.deepEqual(f.batches[1].map(e => e.response_id).sort(), ["b", "d"]);
     assert.deepEqual(Object.values(f.state().files)[0].sent, { a: 50, b: 120, c: 50, d: 50 });
   } finally { await f.close(); }
+});
+
+// Counts the generations parsed by a pass (stderr: "parsed N").
+const COUNT_PARSES = "import atexit, sys\ncount = [0]\nparse = m.parse\ndef counted(blob):\n count[0] += 1\n return parse(blob)\n" +
+  "m.parse = counted\natexit.register(lambda: print('parsed', count[0], file=sys.stderr))\n";
+const parsed = (r) => Number(r.err.match(/parsed (\d+)/)[1]);
+const edit = (f, name, sql, ...values) => {
+  const db = new Database(path.join(f.dir, name + ".db"));
+  try { db.prepare(sql).run(...values); } finally { db.close(); }
+};
+
+test("a changed conversation parses only its new rows and the ones rewritten in place", async () => {
+  const f = await scanFixture();
+  try {
+    const row = (i, output = 7) => generation1212(`r${i}`, { output, step: `s-${i}-`, request: `t-${i}` });
+    f.add("long", Array.from({ length: 50 }, (_, i) => row(i)), Array.from({ length: 50 }, (_, i) => steps1212(`s-${i}-`, `r${i}`)));
+    assert.equal(parsed(await f.collect(COUNT_PARSES)), 50);
+    // One appended generation, and an old one rewritten with its final counts.
+    edit(f, "long", "INSERT INTO steps VALUES (51, ?)", steps1212("new", "rnew"));
+    edit(f, "long", "INSERT INTO gen_metadata VALUES (51, ?)", generation1212("rnew", { step: "new", request: "t-new" }));
+    edit(f, "long", "UPDATE gen_metadata SET data=? WHERE idx=4", row(3, 90));
+    const second = await f.collect(COUNT_PARSES);
+    assert.equal(second.code, 0, second.err);
+    // The rewritten row's step is only looked up in rows that mention it.
+    assert.equal(parsed(second), 2);
+    assert.deepEqual(f.batches[1].map(e => e.response_id).sort(), ["r3", "rnew"]);
+    assert.equal(f.accepted.get("long:r3").usage.output_tokens, 90);
+    // Rewritten again, to another response: the row is new, its old response stays counted.
+    edit(f, "long", "UPDATE gen_metadata SET data=? WHERE idx=1", generation("other"));
+    assert.equal((await f.collect()).code, 0);
+    assert.deepEqual(f.batches[2].map(e => e.response_id), ["other"]);
+    assert.equal(f.accepted.size, 52);
+    // Damaged digests: every row is read again, nothing is sent twice.
+    const saved = f.state(), name = Object.keys(saved.files)[0];
+    for (const rows of ["not base64!", "AAAA", 5, undefined]) {
+      f.writeState({ files: { [name]: { ...saved.files[name], stamp: null, rows } } });
+      assert.equal(parsed(await f.collect(COUNT_PARSES)), 51);
+    }
+    assert.equal(f.batches.length, 3);
+  } finally { await f.close(); }
+});
+
+test("rows not settled yet are read again: undated ones, future ones, partly accepted conversations", async () => {
+  const f = await scanFixture();
+  try {
+    f.add("later", [generation("dated"), generation("undated", { when: null, step: "s", bot: "b" }),
+      generation("future", { when: Math.floor(Date.now() / 1000) + 3600 })]);
+    assert.match((await f.collect()).err, /2 metadata rows unavailable/);
+    assert.deepEqual([...f.accepted.keys()], ["later:dated"]);
+    // Neither generation row changes: a step appears, and the clock moves on.
+    edit(f, "later", "INSERT INTO steps VALUES (1, ?)", Buffer.concat([bytes(1, stamp(WHEN)), bytes(12, "s"), bytes(9, bytes(7, "b"))]));
+    assert.equal((await f.collect("real_time = time.time\ntime.time = lambda: real_time() + 7200\n")).code, 0);
+    assert.deepEqual([...f.accepted.keys()].sort(), ["later:dated", "later:future", "later:undated"]);
+    // A refused row has no digest: it is read and sent again.
+    edit(f, "later", "INSERT INTO gen_metadata VALUES (4, ?)", generation("refused"));
+    f.refuse(true); assert.equal((await f.collect()).code, 1);
+    edit(f, "later", "INSERT INTO gen_metadata VALUES (5, ?)", generation("next"));
+    f.refuse(false); f.expire(); assert.equal((await f.collect()).code, 0);
+    assert.deepEqual(f.batches.at(-1).map(e => e.response_id), ["refused", "next"]);
+  } finally { await f.close(); }
+});
+
+test("a new row sharing its step with a row not read again stays undated", async () => {
+  const f = await scanFixture();
+  try {
+    const shared = (id) => generation1212(id, { step: "shared", useRequestId: true });
+    f.add("shared", [shared("first")], [Buffer.concat([bytes(1, stamp(WHEN)), bytes(12, "shared")])]);
+    assert.equal((await f.collect()).code, 0);
+    edit(f, "shared", "INSERT INTO gen_metadata VALUES (2, ?)", shared("second"));
+    assert.match((await f.collect()).err, /1 metadata rows unavailable/);
+    assert.deepEqual([...f.accepted.keys()], ["shared:first"]);
+  } finally { await f.close(); }
+});
+
+test("many small conversations share requests within the server's row and body limits", async () => {
+  const f = await scanFixture();
+  try {
+    for (let i = 0; i < 30; i++) f.add(`c${i}`, Array.from({ length: 10 }, (_, j) => generation(`r${j}`)));
+    assert.equal((await f.collect()).code, 0);
+    assert.deepEqual(f.batches.map(b => b.length), [300], "one request for 30 databases");
+    assert.equal(f.accepted.size, 300);
+    assert.ok(Object.values(f.state().files).every(e => e.stamp && Object.keys(e.sent).length === 10));
+    // Longest ids and a long model: the body, not the row count, is the limit.
+    // (A long file name would pass Windows' 260-character path limit.)
+    const long = (i) => `${i}`.padEnd(200, "x");
+    f.add("wide", Array.from({ length: 900 }, (_, i) => generation(long(i), { model: "m".repeat(300) })));
+    f.batches.length = 0;
+    assert.equal((await f.collect()).code, 0);
+    assert.ok(f.batches.length > 1, "900 rows are split by size, below the 1,000-row limit");
+    assert.equal(f.batches.flat().length, 900);
+    for (const b of f.batches) assert.ok(JSON.stringify({ messages: b }).length < 230 * 1024);
+  } finally { await f.close(); }
+});
+
+test("a refusal midway completes only the databases accepted in full; the rest is sent once", async () => {
+  const f = await scanFixture();
+  try {
+    for (const name of ["a", "b", "c", "d"]) f.add(name, Array.from({ length: 4 }, (_, i) => generation(`${name}${i}`)));
+    // Requests of 6 rows: a+b, b+c, c+d. The second one is refused.
+    const batch = "m.MAX_BATCH_ROWS = 6\n";
+    const refuse = batch + "upload = m.upload\ncalls = [0]\ndef second(*args):\n calls[0] += 1\n if calls[0] == 2: raise OSError('refused')\n return upload(*args)\nm.upload = second\n";
+    assert.equal((await f.collect(refuse)).code, 1);
+    assert.deepEqual(f.batches.map(b => b.map(e => e.response_id)), [["a0", "a1", "a2", "a3", "b0", "b1"]]);
+    const entries = Object.values(f.state().files);
+    const holding = (id) => entries.find(e => id in e.sent);
+    assert.ok(holding("a0").stamp && holding("a0").rows);
+    assert.deepEqual(Object.keys(holding("b0").sent), ["b0", "b1"]);
+    assert.ok(!holding("b0").stamp && !holding("b0").rows, "b is not complete");
+    assert.equal(entries.filter(e => e.stamp).length, 1);
+    f.expire();
+    assert.equal((await f.collect(batch)).code, 0);
+    assert.deepEqual(f.batches.map(b => b.length), [6, 6, 4]);
+    assert.equal(new Set(f.batches.flat().map(e => e.response_id)).size, 16, "no response lost or sent twice");
+    const calls = f.batches.length;
+    assert.equal((await f.collect(batch)).code, 0); assert.equal(f.batches.length, calls);
+  } finally { await f.close(); }
+});
+
+test("a source that fails unexpectedly does not hold back the pending rows of the others", async () => {
+  const f = await scanFixture();
+  try {
+    f.add("a", [generation("one")]); f.add("b", [generation("two")]);
+    const setup = "original = m.file_stamp\ndef denied(path):\n if path.stem == 'b': raise PermissionError('denied')\n return original(path)\nm.file_stamp = denied\n";
+    assert.equal((await f.collect(setup)).code, 1);
+    assert.deepEqual([...f.accepted.keys()], ["a:one"]);
+    assert.equal((await f.collect(setup)).code, 1); assert.equal(f.batches.length, 1, "and they are recorded");
+    assert.equal((await f.collect()).code, 0); assert.equal(f.accepted.size, 2);
+  } finally { await f.close(); }
+});
+
+test("an answer sent a byte at a time fails at the total deadline; the next run sends the backlog", async () => {
+  const f = await scanFixture();
+  const timers = [];
+  const drip = (response) => timers.push(setInterval(() => response.write(" "), 50));
+  const servers = [
+    // The body, the headers and an error answer (read for its update hint), each one never ending.
+    http.createServer((request, response) => { request.resume(); response.writeHead(200, { "content-length": "1000000" }); drip(response); }),
+    net.createServer((socket) => { socket.on("error", () => {}); socket.write("HTTP/1.1 200 OK\r\nX-Drip: "); timers.push(setInterval(() => socket.write("x"), 50)); }),
+    http.createServer((request, response) => { request.resume(); response.writeHead(426, { "content-length": "60000" }); drip(response); }),
+  ];
+  try {
+    f.add("drip", [generation("one")]);
+    for (const server of servers) {
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      const setup = `m.SERVER = 'http://127.0.0.1:${server.address().port}'\nm.UPLOAD_DEADLINE = 1.5\n`;
+      const started = Date.now();
+      const result = await f.collect(setup);
+      assert.equal(result.code, 1); assert.match(result.err, /TimeoutError: no complete answer/);
+      assert.ok(Date.now() - started < 20000, "well before the 30 s socket timeout");
+    }
+    assert.equal((await f.collect()).code, 0);
+    assert.deepEqual([...f.accepted.keys()], ["drip:one"]);
+  } finally {
+    timers.forEach(clearInterval);
+    for (const server of servers) { server.closeAllConnections?.(); server.close(); }
+    await f.close();
+  }
+});
+
+test("locked databases share one waiting budget; the others are still collected", async () => {
+  const f = await scanFixture();
+  const holders = [];
+  try {
+    for (const name of ["a", "b", "c", "d", "e"]) f.add(name, [generation(name)]);
+    for (const name of ["a", "b", "c", "d"]) {
+      const db = new Database(path.join(f.dir, name + ".db")); db.exec("BEGIN EXCLUSIVE"); holders.push(db);
+    }
+    // Reports how long the pass waited for locks, whatever the machine's load.
+    const setup = "import atexit, sys\nm.BUSY_WAIT = 1\nwaited = [0]\nbegin = m.begin\n" +
+      "def timed(*args):\n t = time.monotonic()\n try: return begin(*args)\n finally: waited[0] += time.monotonic() - t\n" +
+      "m.begin = timed\natexit.register(lambda: print('waited', waited[0], file=sys.stderr))\n";
+    const r = await f.collect(setup);
+    assert.equal(r.code, 1);
+    assert.equal(r.err.match(/busy; retry on next run/g).length, 4);
+    const waited = Number(r.err.match(/waited ([\d.]+)/)[1]);
+    assert.ok(waited >= 0.8 && waited < 2.5, `${waited} s for four locked databases, 1 s budget`);
+    assert.deepEqual([...f.accepted.keys()], ["e:e"]);
+    for (const db of holders.splice(0)) db.close();
+    assert.equal((await f.collect()).code, 0);
+    assert.deepEqual([...f.accepted.keys()].sort(), ["a:a", "b:b", "c:c", "d:d", "e:e"]);
+  } finally { for (const db of holders) db.close(); await f.close(); }
+});
+
+test("a database released within the budget is read in the same pass", async () => {
+  const f = await scanFixture();
+  let holder;
+  try {
+    f.add("brief", [generation("brief")]);
+    holder = new Database(path.join(f.dir, "brief.db")); holder.exec("BEGIN EXCLUSIVE");
+    const flag = path.join(f.home, "waiting");
+    const setup = `begin = m.begin\ndef announced(*args):\n open(${JSON.stringify(flag)}, 'w').close()\n return begin(*args)\nm.begin = announced\nm.BUSY_WAIT = 30\n`;
+    const pass = f.collect(setup);
+    for (let i = 0; i < 300 && !fs.existsSync(flag); i++) await new Promise(resolve => setTimeout(resolve, 50));
+    await new Promise(resolve => setTimeout(resolve, 300));
+    holder.close(); holder = null;
+    assert.equal((await pass).code, 0);
+    assert.deepEqual([...f.accepted.keys()], ["brief:brief"]);
+  } finally { holder?.close(); await f.close(); }
 });
 
 test("malformed checkpoints start over instead of failing every run", async () => {
@@ -1184,7 +1472,7 @@ test("unopenable databases are skipped until they change; busy ones fail the run
       assert.match(first.err, /conversation database skipped until it changes/);
       assert.deepEqual([...f.accepted.keys()], ["ok:ok"]);
       assert.doesNotMatch((await f.collect()).err, /skipped/);
-      const busy = "import sqlite3\nm.read_database = lambda path: (_ for _ in ()).throw(sqlite3.OperationalError('database is locked'))\n";
+      const busy = "import sqlite3\nm.read_database = lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError('database is locked'))\n";
       f.add("later", [generation("later")]);
       const locked = await f.collect(busy); assert.equal(locked.code, 1); assert.match(locked.err, /busy; retry on next run/);
       assert.equal((await f.collect()).code, 0); assert.ok(f.accepted.has("later:later"));

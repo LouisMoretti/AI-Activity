@@ -225,9 +225,37 @@
   is built once per process (it loads the CA certificates). The worker holds
   `antigravity-waiter.lock` until it has `antigravity.lock` (one active, one
   waiting), then waits two seconds for the metadata to land. Run without
-  flags it collects in the foreground (no time limit, exit 1 on failure).
+  flags it collects in the foreground (exit 1 on failure). Reading a large
+  history has no time limit, on purpose; what does not depend on its size
+  has one, since a pass holds `antigravity.lock` (issue #349). An upload has
+  60 s in all (`post`: the exchange runs in a daemon thread given up at the
+  deadline, which also covers the name lookup and a drip-fed answer, on every
+  OS) besides the 30 s socket timeout. Busy databases have 5 s per pass
+  together (`begin`: only time spent waiting for a lock counts); after that a
+  locked one fails at once, the others are still read, and the run exits 1.
+  Any failed token upload starts a back-off noted in the target's checkpoints
+  as `"retry": {failures, failed_at, retry_at}`: 30 s doubling to 15 minutes,
+  or a longer `Retry-After` of at most a day. Runs check it with the lock
+  held, before any database is opened, and stop with a stderr line and exit 1.
+  An accepted request removes it. It is ignored when it cannot be right: a
+  failure in the future (the clock moved back), a wait of over a day, or
+  values of another type. v6's `upload_retry_at` (429/503 only) is dropped.
+  The quota probe keeps its own delays in `antigravity-quota.json`.
   Checkpoints are `~/.cache/ai-activity/antigravity.json` (per target and
-  conversation database, saved when a pass ends, even a failed one); the
+  conversation database, saved when a pass ends, even a failed one, and not
+  rewritten when nothing changed). A database whose `stamp` changed is read
+  again, but only rows whose content digest (`rows`: 72 bits each, base64) is
+  not recorded are parsed (issue #347). "After the last `idx`" would miss rows
+  rewritten in place. A digest is recorded once nothing outside the row can
+  make it count any more: accepted, without usage, or never readable. An
+  undated row has none, since its `steps` row may come later. A step is
+  ambiguous when two responses share it, one of which may be in a row that was
+  not parsed: the rows and `steps` containing the step id's bytes are decoded
+  to tell, so the dates are those of a full read. Digests written by another
+  `VERSION` are ignored. Pending rows of all databases share requests
+  (`Uploads`, issue #348: 1,000 rows, 200 KB); `stamp` and `rows` are
+  recorded by the request that holds the database's last pending row, `sent`
+  by each accepted one, so a refusal midway resends nothing accepted. The
   opt-in quota probe has `antigravity-quota.json` and
   `antigravity-quota.lock` (§5).
 - One-command install: `GET /install.sh` and `GET /install.ps1` (no

@@ -643,26 +643,47 @@ What it does:
 - Imports supported history, then skips every database whose stamp is
   unchanged since all of it was accepted. The stamp covers the database and
   its WAL: mtime, size, ctime, inode, the database header's change counter
-  and the WAL header's salts. A changed database is read again in full (edits
-  to older rows included), but only new responses, or ones with more output
+  and the WAL header's salts. In a changed database every row is compared with
+  the digest of its content recorded when it was accepted: only new rows, rows
+  rewritten in place (wherever they are) and rows still without a date are
+  parsed again, and only new responses, or ones with more output
   tokens, are sent. Checkpoints in `~/.cache/ai-activity/antigravity.json`
-  hold, per server and device key and per conversation (hashed path), that stamp and the output tokens
-  accepted per response id; a batch is recorded only once accepted, and
-  deleted conversations are forgotten. A malformed checkpoint file starts
+  hold, per server and device key and per conversation (hashed path), that
+  stamp, those digests and the output tokens
+  accepted per response id; deleted conversations are forgotten. A new collector version reads every
+  database in full once. A malformed checkpoint file starts
   over (the server deduplicates the replay); removing it replays history
   too. Switching server or device key automatically starts a new import.
-- A busy (locked) database fails the run and is read again next time. Any
+- Pending responses of all conversations share requests of up to 1,000
+  responses and 200 KB (the server takes 256 KB). Each response is recorded
+  once accepted, and a conversation's stamp and digests only once all of its
+  responses were, so a refusal midway loses nothing and the next run sends
+  only the rest.
+- A busy (locked) database fails the run and is read again next time. A run
+  waits at most 5 seconds in all for busy databases, however many there are;
+  after that it only skips those still locked. Any
   other unreadable or unsupported database (not SQLite, another layout, a
   WAL database whose `-shm` file cannot be created) is skipped with a
   warning until its stamp changes.
 - Unconfigured URL/key placeholders exit before reading history. The first
   HTTP/network failure on a usage upload stops the pass, including quota
-  probing. HTTP 429/503 honor `Retry-After` (seconds or HTTP date; bounded
-  to one day, with a one-minute fallback). Device keys are never forwarded
+  probing. A request fails after 30 seconds without progress, and after 60
+  seconds in all, even if the server keeps answering a byte at a time. Device keys are never forwarded
   through redirects.
+- After a failed usage upload of any kind (no connection, a timeout, a
+  refusal) it backs off: 30 seconds, doubling with each failure in a row up
+  to 15 minutes, or the server's `Retry-After` (seconds or HTTP date) when
+  that is longer, at most a day. Until then a run stops before it opens any
+  conversation database, says so on stderr and exits 1, runs by hand
+  included. The first hook or run after that sends the backlog. The back-off
+  is kept per server and key in `antigravity.json`: an accepted request
+  clears it, and so does deleting the file (which resends everything). A
+  locked or unreadable database is not a failed upload.
 - A generation without its own timestamp takes its step's, streamed from
   the same snapshot, only when its step/bot key belongs to one response;
-  otherwise it is skipped with a warning, never dated by import time.
+  otherwise it is skipped with a warning, never dated by import time, and
+  tried again when the database changes. A row that can never be read
+  (unsupported or damaged) is reported once.
   Metadata blobs over 1 MiB are skipped.
 - **Quotas are off by default.** With `AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1` in
   the environment the hooks run in, it collects measured five-hour and weekly
@@ -995,7 +1016,7 @@ Each tool has one Python script in `collectors/`. They share the same design:
 | `codex.py` | `~/.codex/ai-activity-codex.py` | the `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd` hooks; by hand or cron | `~/.codex/sessions`, `~/.codex/archived_sessions` (`CODEX_HOME`) | `codex.json` (byte offset and parser state per rollout), `codex-retry.json` (wait after a failed upload, per target) | `codex.lock`, `codex-waiter.lock` |
 | `cursor.py` | `~/.cursor/hooks/ai-activity-cursor.py` (Windows: `ai-activity-cursor.ps1` next to it) | `afterAgentResponse` user hook; by hand or cron | stdin metrics, then `cursor.db` | `cursor.db` (metrics and one revision checkpoint per target; `--replay` resets the current target) | SQLite transactions, `cursor-db-init.lock`, `cursor.lock`, `cursor-waiter.lock` |
 | `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and on `session.idle`; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database, and the messages accepted in that millisecond; the back-off after a failed upload) | `opencode.lock` |
-| `antigravity.py` | `~/.gemini/ai-activity-antigravity.py` (`GEMINI_CLI_HOME`) | the `PostInvocation` and `Stop` hooks; by hand or cron | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/*.db` (`GEMINI_CLI_HOME`); quotas from `agy`, opt-in | `antigravity.json` (per database checkpoints), `antigravity-quota.json` (quota probe throttle) | `antigravity.lock`, `antigravity-waiter.lock`, `antigravity-quota.lock` |
+| `antigravity.py` | `~/.gemini/ai-activity-antigravity.py` (`GEMINI_CLI_HOME`) | the `PostInvocation` and `Stop` hooks; by hand or cron | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/*.db` (`GEMINI_CLI_HOME`); quotas from `agy`, opt-in | `antigravity.json` (per database checkpoints, the back-off after a failed upload), `antigravity-quota.json` (quota probe throttle) | `antigravity.lock`, `antigravity-waiter.lock`, `antigravity-quota.lock` |
 
 How each one is started:
 
@@ -1035,10 +1056,15 @@ How each one is started:
   `--hook-worker` (internal), which waits two seconds after acquiring the
   collection lock for Antigravity to write its metadata and allows one
   active worker plus one waiter. A launch failure writes stderr and the
-  hook still answers JSON and exits 0. Antigravity runs have no time limit.
+  hook still answers JSON and exits 0. Antigravity runs have no time limit
+  for reading a large history; each upload (60 seconds) and the wait for
+  busy databases (5 seconds per run) do. During the back-off after a failed
+  upload it exits 1 without reading any database, and says when it will try
+  again.
 
 Claude Code, Codex, Cursor and OpenCode runs give up after 15 minutes
-(Antigravity runs have no time limit). Progress already recorded is kept:
+(Antigravity runs have no overall limit, only one per upload and one on
+waiting for busy databases). Progress already recorded is kept:
 Codex saves each accepted file as it goes and at exit, Claude Code, Cursor
 and OpenCode after each accepted batch, and Antigravity each accepted
 response when its pass ends. The

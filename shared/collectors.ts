@@ -12,7 +12,7 @@ export const COLLECTOR_VERSIONS: Record<Tool, number> = {
   "claude-code": 6,
   codex: 5,
   cursor: 3,
-  antigravity: 6,
+  antigravity: 7,
   opencode: 4,
 };
 

@@ -244,7 +244,9 @@ each conversation database under
   once (the largest response), never once per model call.
 - Only new responses, or ones with more output tokens than accepted, are
   sent (partial then final counts, like the other tools); unchanged
-  databases are not read. Cache writes and context are not recorded.
+  databases are not read, and unchanged rows of a changed one are not parsed
+  again. Responses of several
+  conversations share a batch (up to 1,000 rows and 200 KB). Cache writes and context are not recorded.
 - Quotas are opt-in (`AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1`): the probe runs the
   signed-in `agy`, which reaches Google's backend, and Antigravity's terms
   restrict third-party tools. Off, nothing but local metadata is read.
@@ -258,6 +260,10 @@ each conversation database under
   Activity URL/key. A report other than `SUCCESS`, invalid JSON, and
   unknown, disabled, duplicate (same pool and window), other-window or
   out-of-range buckets are dropped.
+- After a refused or failed usage upload the collector backs off before it
+  reads any database again: 30 seconds doubling to 15 minutes, or
+  `Retry-After` (seconds or a date, at most a day) when longer. An accepted
+  batch clears it.
 - Quota uploads back off on their own (five minutes after a failure, or
   `Retry-After`), so they never delay usage uploads.
 

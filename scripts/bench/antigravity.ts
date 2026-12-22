@@ -31,16 +31,21 @@
 //     of databases
 //   steady state pass (nothing changed): no SQLite open, <= 8 KB read per
 //     database, <= 0.5 ms CPU per database on top of the 3.5 x start of a
-//     worker (measured 0.38 ms), state rewritten at <= 16 bytes per response
+//     worker (measured 0.38 ms), state not rewritten
+//   one changed database: <= 0.03 ms CPU per unchanged generation in it (only
+//     new and rewritten rows are parsed, issue #347); the checkpoint takes
+//     about 27 bytes per response
 //   reading databases: <= 0.6 ms CPU per generation (0.2 legacy layout, 0.35
 //     "cli" layout), <= 3 ms CPU per upload request, peak RSS <= 100 MB for a
 //     10,000-generation conversation (measured 51 MB)
 //   hook bursts: one pass at a time, at most one waiting worker, every worker
 //     exits, locks free
 //   unavailable server: <= 1 request per run, <= 2 x worker CPU, exit 1,
-//     nothing saved without progress; 429/503: no request while deferred
-//   stuck server: a run ends within the 30 s socket timeout (not met by a
-//     server that answers one byte every few seconds, see the report)
+//     only the back-off saved without progress; no request and no database
+//     read during the back-off, whatever the failure (30 s to 15 min)
+//   stuck server: a run ends within the 30 s socket timeout, or 60 s with a
+//     server that answers one byte every few seconds (issue #349)
+//   busy databases: <= 5 s of waiting per pass, however many are locked
 //   quota probe: <= 150 ms of CPU more than the same run without it, at most
 //     one probe a minute (five after a failure), never holds the collection lock
 //
@@ -598,7 +603,7 @@ async function main() {
   if (want("drain") && !QUICK) {
     out("## First import of a large history through the server's rate limits");
     out();
-    out("1,000 databases × 100 rows: the collector sends one request per database (at most 200 rows each), and the server allows 300 requests per device key and tool in a burst, refilling 5 per second (§5). Runs are repeated, 1.2 s apart, until one exits 0 or 150 runs have been made (a hook per turn would do the same).");
+    out("1,000 databases × 100 rows: the collector fills shared requests (up to 1,000 rows and 200 KB; one request per database, at most 200 rows, before v7), and the server allows 300 requests per device key and tool in a burst, refilling 5 per second (§5). Runs are repeated, 1.2 s apart, until one exits 0 or 150 runs have been made (a hook per turn would do the same).");
     out();
     await real();
     proxy.mode = { kind: "real" };
@@ -613,7 +618,7 @@ async function main() {
       if (runs.at(-1)!.rc !== 0) await sleep(1200);
     } while (runs.at(-1)!.rc !== 0 && runs.length < LIMIT);
     const t = await summary();
-    const shown = [0, 1, 2, runs.length - 1].filter((v, i, a) => v >= 0 && a.indexOf(v) === i);
+    const shown = [0, 1, 2, runs.length - 1].filter((v, i, a) => v < runs.length && a.indexOf(v) === i);
     table(["run", "wall ms", "CPU ms", "peak RSS MB", "requests", "events stored so far", "exit"],
       shown.map((i) => [String(i + 1), num(runs[i].wall), num(runs[i].cpu), num(runs[i].rss, 1), String(runs[i].requests), String(accepted[i]), String(runs[i].rc)]));
     const later = runs.slice(1, -1);
@@ -628,11 +633,11 @@ async function main() {
     out();
     const d = ds.m();
     const hooks = QUICK ? 50 : 100;
-    out(`${hooks} \`--hook\` invocations, one every 20 ms, during a first import of ${d.dbs * d.rows} rows through a stub that takes 150 ms per request (one request per database: ${d.dbs} requests, about ${num(d.dbs * 0.15, 0)} s of waiting). A sampler lists the processes running this home's collector every 20 ms.`);
+    out(`${hooks} \`--hook\` invocations, one every 20 ms, during a first import of ${d.dbs * d.rows} rows through a stub that takes 1.5 s per request (about 10 requests of up to 200 KB; before v7 one per database: ${d.dbs}). A sampler lists the processes running this home's collector every 20 ms.`);
     out();
     const rowsOut: string[][] = [];
     for (let rep = 0; rep < Math.min(REPEATS, 5); rep++) {
-      proxy.mode = { kind: "delay", ms: 150 };
+      proxy.mode = { kind: "delay", ms: 1500 };
       const h = makeHome("burst", d, url);
       proxy.reset();
       let peak = 0, peakRss = 0, longLived = 0;
@@ -673,14 +678,14 @@ async function main() {
     out("## Slow, unavailable, refusing and stuck servers");
     out();
     const d = ds.s();
-    out(`Dataset: ${d.dbs} databases × ${d.rows} rows (one request per database: ${d.dbs} requests). Foreground passes; the exit code is what the hook worker would report (1 = retry on the next run).`);
+    out(`Dataset: ${d.dbs} databases × ${d.rows} rows (a single request of about 200 KB; before v7 one per database). Foreground passes; the exit code is what the hook worker would report (1 = retry on the next run).`);
     out();
     const rowsOut: string[][] = [];
     const add = (label: string, runs: Run[], note = "") => rowsOut.push([...line(label, runs), note]);
     // Healthy and slow
     add("healthy (ack)", await repeat(REPEATS, () => run(makeHome("f-ack", d, url))));
     proxy.mode = { kind: "delay", ms: 1000 };
-    add("slow: 1 s per request", await repeat(REPEATS, () => run(makeHome("f-slow", d, url))), `${d.dbs} requests in series`);
+    add("slow: 1 s per request", await repeat(REPEATS, () => run(makeHome("f-slow", d, url))), "requests in series");
     // Refusing connections
     {
       const port = await freePort();
@@ -689,7 +694,7 @@ async function main() {
       add("connection refused", runs, "fails at the first upload");
       const h = makeHome("f-refused2", d, () => closed);
       await run(h);
-      add("connection refused, run again on the same state", await repeat(REPEATS, () => run(h)), `state ${stateSize(h)} B: nothing saved, the first database is read again`);
+      add("connection refused, run again on the same state", await repeat(REPEATS, () => run(h)), "backing off: no request, no database read (before v7: the first database read again)");
     }
     // 429 / 503 with Retry-After
     for (const [code, retry] of [[429, "30"], [503, "30"]] as const) {
@@ -701,14 +706,18 @@ async function main() {
       add(`${code} Retry-After ${retry}: next runs while deferred`, again, "no request, no database read");
     }
     proxy.mode = { kind: "status", code: 500 };
-    add("500 without Retry-After", await repeat(REPEATS, () => run(makeHome("f-500", d, url))), "no backoff: the next hook tries again");
+    {
+      const homes = Array.from({ length: REPEATS }, () => makeHome("f-500", d, url));
+      add("500 without Retry-After: first run", await repeat(REPEATS, (i) => run(homes[i])));
+      add("500 without Retry-After: next run", await repeat(REPEATS, (i) => run(homes[i])), "backing off (before v7: a new attempt each time)");
+    }
     proxy.mode = { kind: "ack" };
     // Stuck servers (30 s urllib timeout)
     if (!QUICK) {
       proxy.mode = { kind: "hang" };
       add("server accepts but never answers", await repeat(3, () => run(makeHome("f-hang", d, url), [], { timeout: 120 })), "n = 3: 30 s socket timeout, then exit 1");
       proxy.mode = { kind: "trickle", everyMs: 10000 };
-      add("server answers one byte every 10 s", await repeat(1, () => run(makeHome("f-trickle", d, url), [], { timeout: 100 })), "n = 1, killed by the harness at 100 s");
+      add("server answers one byte every 10 s", await repeat(1, () => run(makeHome("f-trickle", d, url), [], { timeout: 100 })), "n = 1: 60 s deadline, then exit 1 (before v7: killed by the harness at 100 s)");
       proxy.mode = { kind: "ack" };
     }
     table([...HEAD, "note"], rowsOut);
@@ -744,7 +753,7 @@ async function main() {
     out("## Busy conversation databases");
     out();
     const rowsOut: string[][] = [];
-    // A rollout journal database held in an exclusive write transaction blocks readers (timeout 5 s).
+    // A rollout journal database held in an exclusive write transaction blocks readers (5 s of waiting per pass).
     {
       const d = cloneDataset(ds.s(), "busy-clone");
       const holders: Database.Database[] = [];
