@@ -113,30 +113,32 @@ export function ingestRoutes(db: DB) {
     // Quotas and the context gauge are kept even when the rows were refused:
     // they are what the dashboard shows right now.
     db.transaction(() => {
-      if (batch.context && !deleted(batch.measured_at)) {
-        const { session_id, used_pct, window_size } = batch.context;
-        setSessionContext(db, device.user_id, session_id, used_pct, window_size);
-      }
-      // Quotas are snapshots: latest value wins, never summed. They are dated
-      // by the observation time (already capped at now), so a replayed
-      // payload cannot overwrite a newer snapshot with stale rate_limits.
-      for (const q of deleted(batch.measured_at) ? [] : batch.quotas) {
-        insertQuotaSnapshot(db, {
-          device_id: device.id,
-          user_id: device.user_id,
-          account_ref: batch.account_ref,
-          tool: batch.tool,
-          limit_type: q.limit_type,
-          used_pct: q.used_pct,
-          resets_at: q.resets_at,
-          measured_at: batch.measured_at,
-        });
+      // A Codex batch can hold several rollouts: the last one's are the batch's own, applied last.
+      for (const { context, quotas, measured_at } of [...(batch.snapshots ?? []), batch]) {
+        if (deleted(measured_at)) continue;
+        if (context) setSessionContext(db, device.user_id, context.session_id, context.used_pct, context.window_size);
+        // Quotas are snapshots: latest value wins, never summed. They are dated
+        // by the observation time (already capped at now), so a replayed
+        // payload cannot overwrite a newer snapshot with stale rate_limits.
+        for (const q of quotas) {
+          insertQuotaSnapshot(db, {
+            device_id: device.id,
+            user_id: device.user_id,
+            account_ref: batch.account_ref,
+            tool: batch.tool,
+            limit_type: q.limit_type,
+            used_pct: q.used_pct,
+            resets_at: q.resets_at,
+            measured_at,
+          });
+        }
       }
     })();
     if (rowWait) return tooManyRequests(c, rowWait);
 
     if (!batch.single) {
-      return c.json<IngestBatchResult>({ ok: true, messages: batch.messages.length, ...counts, ...update });
+      const snapshots = batch.snapshots?.length ? { snapshots: batch.snapshots.length } : {};
+      return c.json<IngestBatchResult>({ ok: true, messages: batch.messages.length, ...counts, ...snapshots, ...update });
     }
     const result = single as UpsertResult | null;
     return c.json<IngestResult>({

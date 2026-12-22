@@ -169,6 +169,15 @@ Same batch shape (`messages`, `rate_limits`, `context`, `occurred_at`,
   id. Other ids (not `resp_…` / `tc_…`) store no usage.
 - `occurred_at` of a batch is when Codex measured its rate limits (the
   `token_count` line), so a replayed backlog never overrides newer values.
+- One batch can hold several rollouts. `rate_limits`, `context` and
+  `occurred_at` are then the last one's, and `snapshots` has the others', in
+  order: `[{"context": …, "rate_limits": …, "occurred_at": …}]`, each under the
+  same rules (capped time, deletion cutoff) and applied before the batch's own.
+  At most 100 are read, and the answer says how many (`"snapshots": N`). A
+  server from before them stores the responses, ignores the snapshots and
+  does not answer with that count: the collector then posts each rollout's
+  context and limits on their own (`messages: []`) before its progress moves.
+  Payloads without `snapshots` (collectors before v5) are unchanged.
 
 ### OpenCode sources → payload mapping (`POST /api/ingest/opencode`)
 

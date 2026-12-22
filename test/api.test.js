@@ -2074,6 +2074,29 @@ describe("codex ingestion", () => {
     assert.equal(s.context_used_pct, 20);
     assert.equal(s.context_window_size, 258400);
   });
+
+  test("a batch of several sessions records each one's context and limits (snapshots)", async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const names = Array.from({ length: 102 }, (_, i) => `codex-snap-${i}`);
+    const snapshot = (session_id, i) => ({
+      context: { session_id, used_tokens: 1000 * i, window_size: 200000 }, occurred_at: now - 30 + (i === 1 ? 10 : 0),
+      // The second one is the highest of the current window; the batch's own is lower.
+      rate_limits: { primary: { used_percent: i === 1 ? 60 : 40, window_minutes: 300, resets_at: now + 9000 } },
+    });
+    const all = names.map(snapshot);
+    const r = await post({
+      messages: names.map((session_id, i) => codexResponse({ response_id: `resp_snap_${i}`, session_id })),
+      ...all.at(-1), snapshots: [null, "x", ...all.slice(0, -1)],
+    });
+    assert.equal(r.json.stored, 102);
+    assert.equal(r.json.snapshots, 100, "the collector is told they were read");
+    const sessions = (await req(srv.base, "GET", "/api/u/admin/sessions?tool=codex&limit=200")).json.sessions;
+    const pct = (i) => sessions.find((x) => x.session_id === names[i]).context_used_pct;
+    assert.deepEqual([0, 1, 50, 99, 101].map(pct), [0, 0.5, 25, 49.5, 50.5]);
+    assert.equal(pct(100), null, "at most 100 snapshots are read, whatever was sent");
+    const q = (await req(srv.base, "GET", "/api/u/admin/quotas")).json.quotas.find((x) => x.tool === "codex" && x.limit_type === "five_hour");
+    assert.deepEqual([q.used_pct, q.measured_at], [60, now - 20]);
+  });
 });
 
 describe("opencode ingestion", () => {
