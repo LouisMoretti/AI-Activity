@@ -152,47 +152,65 @@ function pushRateDiffs(
   }
 }
 
+/** The entry pricing each model on a UTC day (YYYY-MM-DD), else its oldest: LiteLLM lists current rates only. */
+function entriesInEffect(pricing: PricingFile, day: string): { entry: PriceEntry; model: string }[] {
+  const current = new Map<string, { entry: PriceEntry; model: string }>();
+  const applies = (e: PriceEntry) => (e.from ?? "") <= day;
+  for (const entry of pricing.prices) {
+    for (const model of entry.models) {
+      const key = `${entry.provider}/${model}`;
+      const prev = current.get(key)?.entry;
+      const later = prev !== undefined && (entry.from ?? "") > (prev.from ?? "");
+      // Among the entries in effect the latest wins; among future ones the first to come.
+      const better = !prev || (applies(entry) ? !applies(prev) || later : !applies(prev) && !later);
+      if (better) current.set(key, { entry, model });
+    }
+  }
+  return [...current.values()];
+}
+
 /**
- * Compares every priority rate LiteLLM also lists (same provider and model),
- * and finds new models in the model lines the file prices. Only fields both
- * sides publish are compared; a value LiteLLM lacks is never taken for a
- * difference.
+ * Compares every priority rate in effect on `day` (default: today, UTC) that
+ * LiteLLM also lists (same provider and model; past and announced rates are
+ * left out), and finds new models in the model lines the file prices. Only
+ * fields both sides publish are compared; a value LiteLLM lacks is never
+ * taken for a difference.
  */
-export function comparePricing(pricing: PricingFile, list: Record<string, unknown>): PricingDrift {
+export function comparePricing(
+  pricing: PricingFile, list: Record<string, unknown>, day = new Date().toISOString().slice(0, 10),
+): PricingDrift {
   const catalog = catalogOf(list);
   const differences: RateDifference[] = [];
   const thresholdDifferences: ThresholdDifference[] = [];
   const newModels: NewModel[] = [];
   let compared = 0;
 
-  for (const entry of pricing.prices) {
-    for (const model of entry.models) {
-      const listed = catalog.find(entry.provider, model);
-      if (!listed) continue;
-      compared++;
-      const litellmKey = listed.source.startsWith("litellm:") ? listed.source.slice("litellm:".length) : listed.source;
-      const pAbove = entry.longContextAbove ?? [];
-      const lAbove = listed.longContextAbove ?? [];
-      if (lAbove.length && !sameNumbers(pAbove, lAbove)) {
-        thresholdDifferences.push({
-          provider: entry.provider, model, priority: [...pAbove], litellm: [...lAbove], source: entry.source, litellmKey,
-        });
-      }
-      for (const tier of DRIFT_TIERS) {
-        const pTier = entry[tier];
-        const lTier = listed[tier];
-        if (!pTier || !lTier) continue;
-        pushRateDiffs(differences, entry, model, tier, pTier.rates, lTier.rates, null, litellmKey);
-        // Long-context rates at each threshold both sides publish; a tier
-        // LiteLLM has no long-context rates for is skipped, never guessed.
-        if (!pTier.long || !lAbove.length) continue;
-        for (const threshold of pAbove) {
-          const li = lAbove.indexOf(threshold);
-          if (li < 0) continue;
-          const lRates = lTier.long?.[li] ?? null;
-          if (!lRates) continue;
-          pushRateDiffs(differences, entry, model, tier, pTier.long[pAbove.indexOf(threshold)], lRates, threshold, litellmKey);
-        }
+  for (const { entry, model } of entriesInEffect(pricing, day)) {
+    const listed = catalog.find(entry.provider, model);
+    if (!listed) continue;
+    compared++;
+    const litellmKey = listed.source.startsWith("litellm:") ? listed.source.slice("litellm:".length) : listed.source;
+    const pAbove = entry.longContextAbove ?? [];
+    const lAbove = listed.longContextAbove ?? [];
+    if (lAbove.length && !sameNumbers(pAbove, lAbove)) {
+      thresholdDifferences.push({
+        provider: entry.provider, model, priority: [...pAbove], litellm: [...lAbove], source: entry.source, litellmKey,
+      });
+    }
+    for (const tier of DRIFT_TIERS) {
+      const pTier = entry[tier];
+      const lTier = listed[tier];
+      if (!pTier || !lTier) continue;
+      pushRateDiffs(differences, entry, model, tier, pTier.rates, lTier.rates, null, litellmKey);
+      // Long-context rates at each threshold both sides publish; a tier
+      // LiteLLM has no long-context rates for is skipped, never guessed.
+      if (!pTier.long || !lAbove.length) continue;
+      for (const threshold of pAbove) {
+        const li = lAbove.indexOf(threshold);
+        if (li < 0) continue;
+        const lRates = lTier.long?.[li] ?? null;
+        if (!lRates) continue;
+        pushRateDiffs(differences, entry, model, tier, pTier.long[pAbove.indexOf(threshold)], lRates, threshold, litellmKey);
       }
     }
   }
