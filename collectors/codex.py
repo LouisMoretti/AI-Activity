@@ -20,6 +20,14 @@ while the server is down: the next run sends the rest with its original
 times. Delete that file to send everything again (the server stores each
 response once).
 
+Rollouts share requests (up to 400 responses, 100 rollouts and 240 KiB each),
+so a first import does not spend the server's request budget on one request
+per rollout. After a refused or failed upload, runs stop before reading any
+rollout until a delay has passed: 30 seconds, doubled by each failure in a row
+up to 15 minutes, or the server's Retry-After when that is longer. It is kept
+per server and device key in ~/.cache/ai-activity/codex-retry.json; a run
+stopped by it says so on stderr and exits 1. Delete that file to retry now.
+
 With --hook (macOS, Windows, or Unix without setsid), it answers the hook at
 once and runs itself again, detached, to do the upload. Most hooks never
 upload anything, so the network modules are only imported when a post is
@@ -46,7 +54,7 @@ else:
 
 # Bump on every change to this file, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 4
+VERSION = 5
 COLLECTOR = {"name": "codex", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
@@ -55,7 +63,16 @@ KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
 HOME = os.path.expanduser("~")
 CODEX_HOME = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
 CACHE = os.path.join(HOME, ".cache", "ai-activity")
+# One request holds at most this many responses, bytes and rollouts. The server
+# refuses a body over 256 KiB; what is left covers the envelope. It reads at
+# most 100 snapshots (MAX_SNAPSHOTS, server/lib/ingest.ts).
 BATCH = 400
+BODY_LIMIT = 240 * 1024
+ROLLOUTS = 100
+# Seconds without uploads after a failure, doubled by each one in a row.
+RETRY_FIRST = 30
+RETRY_MAX = 15 * 60
+RETRY_AFTER_MAX = 86400  # the longest Retry-After honored, like the other collectors
 # A rollout is read this many bytes at a time (whole lines): a long session
 # can be hundreds of megabytes, and reading it whole took about three times
 # its size in memory.
@@ -240,11 +257,15 @@ def opener():
     return _opener
 
 
+def wire(body):
+    return json.dumps(body, separators=(",", ":")).encode()
+
+
 def post(body):
     import urllib.error
     import urllib.request
     req = urllib.request.Request(
-        SERVER.rstrip("/") + "/api/ingest/codex", data=json.dumps(dict(body, collector=COLLECTOR)).encode(),
+        SERVER.rstrip("/") + "/api/ingest/codex", data=wire(dict(body, collector=COLLECTOR)),
         headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
     try:
         raw = opener().open(req, timeout=60).read()
@@ -252,7 +273,11 @@ def post(body):
         if error.code == 426:  # too old for this server: nothing is accepted until updated
             report_update(answer_of(error.read(1 << 16)))
         raise
-    report_update(answer_of(raw))
+    answer = answer_of(raw)
+    report_update(answer)
+    if answer.get("ok") is not True:  # e.g. a proxy's own page: not the server's
+        raise ValueError("server did not acknowledge the batch")
+    return answer
 
 
 def answer_of(raw):
@@ -323,6 +348,128 @@ def for_target(saved):
         offsets = {"fields": FIELDS}
     targets[fp] = offsets  # most recently used last
     return {"targets": dict(list(targets.items())[-KEPT_TARGETS:])}, offsets
+
+
+def retry_after(error):
+    """Seconds the server asked to wait (Retry-After: seconds or an HTTP
+    date), or 0 without a valid one."""
+    value = str((getattr(error, "headers", None) or {}).get("Retry-After") or "").strip()
+    if value.isascii() and value.isdigit():
+        # Longer numbers are past the limit anyway (and int() refuses huge ones).
+        return min(RETRY_AFTER_MAX, int(value[:18]))
+    try:
+        import email.utils
+        delay = email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+    except (IndexError, TypeError, ValueError, OverflowError, OSError):
+        return 0
+    return max(0, min(RETRY_AFTER_MAX, delay))
+
+
+class Backoff:
+    """The wait after a failed upload, per target, in codex-retry.json: apart
+    from the offsets, so a run that has to wait does not load them, and a
+    failure never rewrites them. Only used while holding codex.lock."""
+
+    def __init__(self):
+        self.path = os.path.join(CACHE, "codex-retry.json")
+        self.fp = target()
+        try:
+            with open(self.path) as f:
+                saved = json.load(f)
+        except (OSError, ValueError, RecursionError):
+            saved = None
+        targets = saved.get("targets") if isinstance(saved, dict) else None
+        self.targets = {k: v for k, v in targets.items() if isinstance(v, dict)} if isinstance(targets, dict) else {}
+
+    def left(self):
+        """Seconds still to wait, 0 when uploads may go on. An entry that makes
+        no sense, or a failure dated in the future (the clock moved back since),
+        never holds uploads up."""
+        entry = self.targets.get(self.fp, {})
+        failed_at, delay = entry.get("failed_at"), entry.get("delay")
+        if type(failed_at) not in (int, float) or type(delay) not in (int, float):
+            return 0
+        now = time.time()
+        if not (0 < delay <= RETRY_AFTER_MAX and failed_at <= now < failed_at + delay):
+            return 0
+        return failed_at + delay - now
+
+    def failed(self, error):
+        failures = self.targets.pop(self.fp, {}).get("failures")
+        failures = failures + 1 if type(failures) is int and 0 < failures < 100 else 1
+        delay = max(min(RETRY_MAX, RETRY_FIRST * 2 ** (failures - 1)), retry_after(error))
+        # Most recently failed last: the oldest go first.
+        self.targets[self.fp] = {"failures": failures, "failed_at": time.time(), "delay": delay}
+        self.targets = dict(list(self.targets.items())[-KEPT_TARGETS:])
+        self.store()
+
+    def accepted(self):
+        if self.targets.pop(self.fp, None) is not None:
+            self.store()
+
+    def store(self):
+        # The upload's own outcome matters more than this file.
+        with contextlib.suppress(OSError):
+            save(self.path, {"targets": self.targets})
+
+
+class Uploads:
+    """Coalesces rollouts into requests within the server's limits. A
+    rollout's offset moves in `state` only once the request that ends it (so
+    every one before it too) was accepted."""
+
+    def __init__(self, state, backoff):
+        self.state, self.backoff = state, backoff
+        self.changed = False  # state has offsets that are not saved yet
+        self.clear()
+
+    def clear(self):
+        self.messages, self.snapshots, self.done, self.size = [], [], {}, 0
+
+    def add(self, path, messages, snapshot, offset):
+        """One rollout: its new responses, its snapshot (the context and rate
+        limits, sent with each request that holds some of it), and the offset
+        to keep once all of it is accepted."""
+        snapshot_size = len(wire(snapshot)) + 1
+        inside = False  # the pending request already has this snapshot
+        for message in messages or [None]:
+            size = len(wire(message)) + 1 if message else 0
+            if (len(self.messages) >= BATCH or not inside and len(self.snapshots) >= ROLLOUTS
+                    or self.size + size + (0 if inside else snapshot_size) > BODY_LIMIT):
+                self.send()
+                inside = False
+            if not inside:
+                self.snapshots.append(snapshot)
+                self.size += snapshot_size
+                inside = True
+            if message:
+                self.messages.append(message)
+                self.size += size
+        self.done[path] = offset
+
+    def send(self):
+        if not self.snapshots:
+            return
+        # The last rollout's snapshot is the payload's own, as when a request
+        # held one rollout; the server applies the others before it, in order.
+        body = dict(self.snapshots[-1], messages=self.messages)
+        if len(self.snapshots) > 1:
+            body["snapshots"] = self.snapshots[:-1]
+        try:
+            answer = post(body)
+            if "snapshots" in body and answer.get("snapshots") != len(body["snapshots"]):
+                # A server from before `snapshots` stored the responses but only
+                # the last rollout's context and limits: send each on its own
+                # (all of them, so the last one still has the last word).
+                for snapshot in self.snapshots:
+                    post(dict(snapshot, messages=[]))
+        except Exception as error:  # the time limit too, when it hits a request
+            self.backoff.failed(error)
+            raise
+        self.backoff.accepted()
+        self.state.update(self.done)
+        self.changed = self.changed or bool(self.done)
+        self.clear()
 
 
 def timeout(signum, frame):
@@ -410,6 +557,12 @@ def main():
         try:
             unlock(waiter)  # a hook firing from now on queues the next run
             waiter = None
+            # Read here, not before the lock: the run just waited for may have failed.
+            backoff = Backoff()
+            left = backoff.left()
+            if left:  # nothing is read; said out loud for a run by hand or from cron
+                raise RuntimeError("uploads wait %d more seconds after a failed one; delete %s to retry now"
+                                   % (left + 1, backoff.path))
             path = os.path.join(CACHE, "codex.json")
             try:
                 with open(path) as f:
@@ -422,25 +575,34 @@ def main():
             # Progress is kept per accepted file and saved as the run goes and when it
             # ends, even cut short (time limit, server error): a long backlog still
             # gets through over several runs instead of starting over each time.
-            changed, saved_at = False, time.monotonic()
+            uploads, saved_at = Uploads(state, backoff), time.monotonic()
             try:
                 for f in sorted(files):
-                    saved = state.get(f)
-                    if saved and saved[0] == os.path.getsize(f):
-                        continue
-                    messages, limits, context, new = read(f, state)
-                    base = {"context": context}
-                    if limits:
-                        base["rate_limits"], base["occurred_at"] = limits
+                    try:
+                        saved = state.get(f)
+                        if saved and saved[0] == os.path.getsize(f):
+                            continue
+                        messages, limits, context, new = read(f, state)
+                    except TimeoutError:
+                        raise
+                    except Exception:
+                        # A rollout that cannot be read ends the run, but the
+                        # ones before it still go out.
+                        uploads.send()
+                        raise
                     if messages or limits or context:
-                        for i in range(0, max(len(messages), 1), BATCH):
-                            post(dict(base, messages=messages[i:i + BATCH]))
-                    state[f], changed = new, True
-                    if time.monotonic() - saved_at > 10:
+                        snapshot = {"context": context}
+                        if limits:
+                            snapshot["rate_limits"], snapshot["occurred_at"] = limits
+                        uploads.add(f, messages, snapshot, new)
+                    else:  # nothing to send
+                        state[f], uploads.changed = new, True
+                    if uploads.changed and time.monotonic() - saved_at > 10:
                         save(path, stored)
-                        changed, saved_at = False, time.monotonic()
+                        uploads.changed, saved_at = False, time.monotonic()
+                uploads.send()
             finally:
-                if changed:
+                if uploads.changed:
                     save(path, stored)
         finally:
             unlock(collection)

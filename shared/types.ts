@@ -390,6 +390,8 @@ export interface IngestBatchResult {
   stored: number;
   updated: number;
   deduped: number;
+  /** How many of the payload's `snapshots` were read (absent without any): tells the collector this server knows them. */
+  snapshots?: number;
   update?: CollectorUpdate;
 }
 

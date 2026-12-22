@@ -183,6 +183,26 @@ describe("pricing drift comparison", () => {
     assert.match(report, /\| `openai\/gpt-5\.5` \| standard \| input \| 272,000 \| — \| 5 \|/);
   });
 
+  test("only the rate in effect is compared: a superseded or announced one is not drift (#357)", () => {
+    const at = (input, from) => ({
+      provider: "openai", models: ["gpt-6-sol"], ...(from ? { from } : {}), standard: { rates: { input, output: 10 } }, source: OPENAI,
+    });
+    const list = { "gpt-6-sol": lite("openai", { standard: { input: 5, output: 10 } }) };
+    const entries = [at(4), at(5, "2026-12-01"), at(6, "2027-03-01")];
+    const inputs = (prices, day) => {
+      const drift = comparePricing(pricingFile(prices), list, day);
+      assert.equal(drift.compared, 1);
+      return drift.differences.map((d) => d.priority);
+    };
+    for (const prices of [entries, [...entries].reverse()]) {
+      assert.deepEqual(inputs(prices, "2026-11-30"), [4]);
+      assert.deepEqual(inputs(prices, "2026-12-01"), []);
+      assert.deepEqual(inputs(prices, "2027-03-01"), [6]);
+      // Before every dated entry: the oldest, as usage is priced.
+      assert.deepEqual(inputs(prices.filter((p) => p.from), "2026-11-30"), []);
+    }
+  });
+
   test("new models of priced providers and lines are reported; resellers, other providers and unpriced lines are not", () => {
     const pricing = pricingFile([
       anthropicEntry(),

@@ -66,6 +66,40 @@ describe("Anthropic rates", () => {
     close(usd({ band: contextBandOf(900_000), input: M }), 4);
   });
 
+  test("Sonnet 5.5's cache reads cost half from Oct 7: earlier usage keeps the launch rate (#357)", () => {
+    const read = (model, day) => usd({ model, cache_read: M }, Date.parse(`${day}T12:00:00Z`) / 1000);
+    close(read("claude-sonnet-5-5", "2026-10-06"), 0.2);
+    close(read("claude-sonnet-5-5", "2026-10-07"), 0.1);
+    close(read("claude-sonnet-5", "2026-10-07"), 0.2);
+    assert.equal(priceGroup(group({ model: "claude-sonnet-5-5", input: M })).fallback, false);
+  });
+
+  test("Haiku 5.5 above 100K prompt tokens; Fable 5.2 fast mode with its cache multipliers (#357)", () => {
+    const haiku = (prompt, over = {}) => usd({ model: "claude-haiku-5-5", band: contextBandOf(prompt), input: M, output: M, cache_read: M, ...over });
+    close(haiku(100_000), 0.1 + 0.5 + 0.01);
+    close(haiku(100_001), 0.5 + 2.5 + 0.05);
+    close(haiku(300_000, { inference_geo: "us" }), (0.5 + 2.5 + 0.05) * 1.1);
+    // Another model's threshold changes nothing for the others.
+    close(usd({ band: contextBandOf(150_000), input: M }), 4);
+    close(usd({ model: "claude-fable-5-2", service_tier: "fast", input: M, output: M, cache_read: M, cache_write: 2 * M, cache_write_1h: M }),
+      16 + 80 + 0.4 + 20 + 32);
+  });
+
+  test("Opus 5.6 and Sonnet 5.6: every published rate since launch, no fast rate for Sonnet (#357)", () => {
+    const launch = Date.parse("2026-12-21T12:00:00Z") / 1000;
+    const all = { input: M, output: M, cache_read: M, cache_write: 2 * M, cache_write_1h: M };
+    const opus = { model: "claude-opus-5-6", ...all };
+    const sonnet = { model: "claude-sonnet-5-6", ...all };
+    close(usd(opus, launch), 4 + 20 + 0.2 + 5 + 8);
+    close(usd({ ...opus, service_tier: "fast" }, launch), 8 + 40 + 0.4 + 10 + 16);
+    close(usd({ ...opus, inference_geo: "us" }, launch), (4 + 20 + 0.2 + 5 + 8) * 1.1);
+    close(usd({ ...opus, band: contextBandOf(900_000) }, launch), 4 + 20 + 0.2 + 5 + 8);
+    close(usd(sonnet, launch), 2 + 10 + 0.1 + 2.5 + 4);
+    close(usd({ ...sonnet, inference_geo: "us" }, launch), (2 + 10 + 0.1 + 2.5 + 4) * 1.1);
+    assert.equal(usd({ ...sonnet, service_tier: "fast" }, launch), null);
+    assert.equal(priceGroup(group(sonnet, launch)).fallback, false);
+  });
+
   test("a tier the tool never records as standard is unpriced", () => {
     assert.equal(usd({ service_tier: "priority", input: M }), null);
     close(usd({ service_tier: "standard", input: M }), 4);
@@ -77,7 +111,7 @@ describe("OpenAI rates", () => {
 
   test("standard, long context above 272K, Fast (priority), Flex and Ultrafast", () => {
     close(usd(codex({ input: M, cache_read: M, cache_write: M, output: M })), 2 + 0.2 + 2.5 + 10);
-    assert.equal(contextBandOf(250_000), 1);
+    assert.equal(contextBandOf(250_000), 2);
     close(usd(codex({ band: contextBandOf(250_000), input: M })), 2); // above 200K, not above 272K
     close(usd(codex({ band: contextBandOf(300_000), input: M, output: M })), 4 + 15);
     close(usd(codex({ service_tier: "priority", input: M })), 4);
@@ -104,6 +138,36 @@ describe("OpenAI rates", () => {
     // Luna's rates changed on Jul 30: the period from Aug 21 is covered too.
     assert.equal(priceGroup(group(codex({ model: "gpt-5.6-luna", input: M }), Date.parse("2026-09-01T00:00:00Z") / 1000)).fallback, false);
     assert.equal(priceGroup(group(codex({ model: "gpt-5.6-luna", input: M }), Date.parse("2026-07-29T00:00:00Z") / 1000)).fallback, true);
+  });
+
+  test("GPT-5.6 Sol's promotion ends after Nov 30: earlier usage keeps the promotional rates (#357)", () => {
+    const at = (day) => Date.parse(`${day}T12:00:00Z`) / 1000;
+    const all = { input: M, output: M, cache_read: M, cache_write: M };
+    for (const model of ["gpt-5.6-sol", "gpt-5.6"]) {
+      close(usd(codex({ model, ...all }), at("2026-11-30")), 4 + 20 + 0.4 + 5);
+      close(usd(codex({ model, ...all }), at("2026-12-01")), 5 + 30 + 0.5 + 6.25);
+      close(usd(codex({ model, ...all, service_tier: "priority" }), at("2026-12-01")), 10 + 60 + 1 + 12.5);
+      close(usd(codex({ model, ...all, service_tier: "flex" }), at("2026-12-01")), 2.5 + 15 + 0.25 + 3.125);
+      close(usd(codex({ model, ...all, band: contextBandOf(300_000) }), at("2026-12-01")), 10 + 45 + 1 + 12.5);
+    }
+  });
+
+  test("GPT-6.2's promotional Ultrafast ends on Mar 1 2027, Standard unchanged (#357)", () => {
+    const at = (day) => Date.parse(`${day}T12:00:00Z`) / 1000;
+    for (const [model, now, later, standard] of [["gpt-6.2-astra", 24, 48, 8], ["gpt-6.2-sol", 6, 12, 2]]) {
+      close(usd(codex({ model, service_tier: "ultrafast", input: M }), at("2027-02-28")), now);
+      close(usd(codex({ model, service_tier: "ultrafast", input: M }), at("2027-03-01")), later);
+      for (const day of ["2027-02-28", "2027-03-01"]) close(usd(codex({ model, input: M }), at(day)), standard);
+    }
+  });
+
+  test("rates OpenAI does not publish stay unpriced: pro cache reads and long Flex, Astra 6.3 Flex (#357)", () => {
+    close(usd(codex({ model: "gpt-5.5-pro", input: M, output: M })), 30 + 180);
+    assert.equal(usd(codex({ model: "gpt-5.5-pro", input: M, cache_read: 1 })), null);
+    assert.equal(usd(codex({ model: "gpt-5.5-pro", service_tier: "flex", band: contextBandOf(300_000), input: M })), null);
+    close(usd(codex({ model: "gpt-5.4-pro", service_tier: "flex", band: contextBandOf(300_000), input: M })), 30);
+    assert.equal(usd(codex({ model: "gpt-6.3-astra", service_tier: "flex", input: M })), null);
+    close(usd(codex({ model: "gpt-6.1-terra", service_tier: "flex", input: M })), 0.5);
   });
 
   test("a model recorded with a non-OpenAI provider never gets OpenAI's verified rate (#279)", () => {
@@ -335,8 +399,8 @@ describe("several long-context tiers per model (#270)", () => {
     assert.deepEqual(entry.longContextAbove, [128000, 200000]);
     assert.deepEqual(entry.standard.long, [{ input: 2, output: 15 }, { input: 4, output: 20 }]);
     assert.deepEqual(catalog.thresholds, [128000, 200000]);
-    // The SQL band counts the catalog's thresholds and the priority file's (200K, 272K) alike.
-    assert.deepEqual(longContextThresholds(catalog), [128000, 200000, 272000]);
+    // The SQL band counts the catalog's thresholds and the priority file's (100K, 200K, 272K) alike.
+    assert.deepEqual(longContextThresholds(catalog), [100000, 128000, 200000, 272000]);
   });
 
   test("each request is priced at the highest tier its prompt exceeds, for the whole request", () => {

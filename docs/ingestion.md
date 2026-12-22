@@ -16,10 +16,9 @@ machine: a Claude Code import never holds up Codex), all `429` with
 - 300 requests, refill 5/s: batches that write rows, and posts with only
   quotas / context.
 - 3,000 replays, refill 50/s: batches whose messages were all stored
-  already (the request is given back and charged here instead). The
-  collectors resend their whole backlog after any refusal (the Claude Code
-  one only saves its offsets once a run is fully accepted), so replays
-  need this much larger budget.
+  already (the request is given back and charged here instead). A
+  collector whose progress was reset, or that got a new key, resends its
+  whole history, so replays need this much larger budget.
 - 100,000 rows written (stored or updated), refill 100/s. A batch is charged
   what it wrote, after the fact, so it can push the device into debt;
   while in debt, a batch that would write rows is rolled back (`429`) but
@@ -170,6 +169,15 @@ Same batch shape (`messages`, `rate_limits`, `context`, `occurred_at`,
   id. Other ids (not `resp_…` / `tc_…`) store no usage.
 - `occurred_at` of a batch is when Codex measured its rate limits (the
   `token_count` line), so a replayed backlog never overrides newer values.
+- One batch can hold several rollouts. `rate_limits`, `context` and
+  `occurred_at` are then the last one's, and `snapshots` has the others', in
+  order: `[{"context": …, "rate_limits": …, "occurred_at": …}]`, each under the
+  same rules (capped time, deletion cutoff) and applied before the batch's own.
+  At most 100 are read, and the answer says how many (`"snapshots": N`). A
+  server from before them stores the responses, ignores the snapshots and
+  does not answer with that count: the collector then posts each rollout's
+  context and limits on their own (`messages: []`) before its progress moves.
+  Payloads without `snapshots` (collectors before v5) are unchanged.
 
 ### OpenCode sources → payload mapping (`POST /api/ingest/opencode`)
 
@@ -199,6 +207,9 @@ Same batch shape (`messages`, `rate_limits`, `context`, `occurred_at`,
   no 5-hour or weekly window. `cost` is never read. Billing mode per
   session (BYOK vs OpenCode's own) is not recorded yet: it cannot be told
   from the database (a zero cost is free, subscription or unknown price).
+- After a refused or failed post the collector backs off before its next
+  read: 30 seconds doubling to 15 minutes, or `Retry-After` (seconds or a
+  date, at most a day) when longer. An accepted batch clears it.
 
 ### Antigravity sources → payload mapping (`POST /api/ingest/antigravity`)
 

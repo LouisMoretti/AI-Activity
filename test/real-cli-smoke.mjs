@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startServer, newDevice, req, processesGone, tempHome } from "./helpers.js";
-import { runtimeEnv } from "./cli-env.mjs";
+import { asksFolderTrust, runtimeEnv, trustedProjects } from "./cli-env.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const require = createRequire(import.meta.url);
@@ -39,7 +39,11 @@ function run(bin, args, env, { cwd, input = "", timeout = 30000 } = {}) {
       clearTimeout(timer);
       resolve({ code, output });
     };
-    const timer = setTimeout(() => { child.kill(); finish(null); }, timeout);
+    const timer = setTimeout(() => {
+      child.kill();
+      output += `\n[killed: still running after ${timeout} ms]`;
+      finish(null);
+    }, timeout);
     child.on("error", (error) => { if (!done) { done = true; clearTimeout(timer); reject(error); } });
     child.on("close", finish);
   });
@@ -121,8 +125,9 @@ function interactiveClaudePty(cli, env, cwd, uploaded, modelCalled) {
     };
     child.onData((part) => {
       output += part;
-      if (!trusted && output.includes("Quick") && output.includes("safety") && output.includes("trust")) {
+      if (!trusted && asksFolderTrust(output)) {
         trusted = true;
+        console.log("claude-code: folder trust dialog shown, answering Yes");
         setTimeout(() => child.write("\x1b[B"), 300);
         setTimeout(() => child.write("\r"), 600);
       }
@@ -252,6 +257,18 @@ async function ingestProxy(upstream, tool, key) {
   return { ...srv, uploads };
 }
 
+/** Removes a test's home; a process that just ended can hold it a little longer on Windows. */
+async function removeHome(home) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return fs.rmSync(home, { recursive: true, force: true });
+    } catch (error) {
+      if (process.platform !== "win32" || attempt >= 10) throw error;
+      await sleep(500);
+    }
+  }
+}
+
 async function smoke(tool, cli) {
   const home = tempHome(`ai-activity-real-${tool}-`);
   const work = path.join(home, "work");
@@ -262,8 +279,8 @@ async function smoke(tool, cli) {
     fs.mkdirSync(path.join(home, "AppData", "Local"), { recursive: true });
   }
   if (tool === "claude-code") fs.writeFileSync(path.join(home, ".claude.json"), JSON.stringify({
-    hasCompletedOnboarding: true, lastOnboardingVersion: process.env.CLAUDE_CLI_VERSION || "2.1.337", theme: "dark",
-    projects: { [work]: { hasTrustDialogAccepted: true } },
+    hasCompletedOnboarding: true, lastOnboardingVersion: process.env.CLAUDE_CLI_VERSION || "2.1.353", theme: "dark",
+    projects: trustedProjects(work),
   }));
   const app = await startServer();
   const key = (await newDevice(app.base, `real-${tool}`)).key;
@@ -278,6 +295,7 @@ async function smoke(tool, cli) {
     ANTHROPIC_BASE_URL: model.base, ANTHROPIC_API_KEY: "local-test-key",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_TELEMETRY: "1",
     MOCK_API_KEY: "local-test-key", OPENCODE_DISABLE_AUTOUPDATE: "1" };
+  let failure;
   try {
     const install = process.platform === "win32"
       ? await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
@@ -313,7 +331,8 @@ env_key = "MOCK_API_KEY"
           "-m", "gpt-test", "Say hello."]
         : ["--log-level", "DEBUG", "run", "--model", "openai/gpt-test", "--format", "json", "Say hello."],
       env, { cwd: work, timeout: tool === "opencode" && process.platform === "win32" ? 90000 : 30000 });
-    if (tool === "codex") assert.equal(result.code, 0, result.output.slice(-2000));
+    if (tool === "codex") assert.equal(result.code, 0,
+      `codex exec: exit ${result.code}, ${model.calls.length} model calls, ${ingest.uploads.length} uploads: ${result.output.slice(-2000)}`);
     const logDir = path.join(home, ".local", "share", "opencode", "log");
     const logs = tool === "opencode" && fs.existsSync(logDir)
       ? fs.readdirSync(logDir).sort().slice(-1).map((file) => fs.readFileSync(path.join(logDir, file), "utf8").slice(-4000)).join("\n")
@@ -327,12 +346,21 @@ env_key = "MOCK_API_KEY"
     assert.ok(ingest.uploads.some((body) => body.messages?.some((message) => message.usage.input_tokens === 12 &&
       message.usage.output_tokens === 7)), `real ${tool}: no upload carried the stub's usage (12 in, 7 out)`);
     console.log(`${tool}: real CLI, hook, collector and ingestion passed in ${Date.now() - before} ms`);
+  } catch (error) {
+    failure = error;
+    throw error;
   } finally {
     await processesGone(home);
     await ingest.close();
     await model.close();
     await app.stop();
-    fs.rmSync(home, { recursive: true, force: true });
+    try {
+      await removeHome(home);
+    } catch (error) {
+      // Never in place of what failed first; on its own it still fails the test.
+      if (!failure) throw error;
+      console.error(`${tool}: cleanup failed too: ${error.message}`);
+    }
   }
 }
 

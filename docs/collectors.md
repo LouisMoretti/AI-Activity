@@ -27,15 +27,34 @@
   not measured): hook or status line command ≤ 100 ms median, ≤ 150 ms
   worst, ≤ 100 CPU-ms, ≤ 25 MB (measured 65-73 ms, 16 MB); a run with
   nothing new ≤ 0.2 CPU-s up to 500 transcript files (≤ 0.6 s at 5,000;
-  the offsets file is rewritten each time), no request, ≤ 30 MB (0.09-0.12
+  the offsets file is written only when something moved), no request, ≤ 30 MB (0.09-0.12
   s, 20 MB); a few new messages ≤ 0.3 CPU-s and one request (0.17-0.21 s);
   first import ≤ 0.15 CPU-s + 0.25 ms per message id + 8 ms per MB of
   transcripts, one request per 400 ids (10,000 ids in 527 MB: 5 s, 25
-  requests; 100,000 ids: 21 s of CPU in 103 s, bound by the server); peak
-  RSS ≤ 30 MB + 4 KB per id (64 MB at 10,000 ids, 314 MB at 100,000).
-  Known over budget: a single transcript costs ~3× its size in RSS (211
-  MB: 625 MB) and a refusing server makes every hook re-read the whole
-  history (follow-ups #341 to #344).
+  requests; 100,000 ids: 25 s of CPU in 91 s, bound by the server); peak
+  RSS ≤ 30 MB + 2 KB per id, whatever the size of a transcript (46 MB at
+  10,000 ids, 108 MB at 100,000; one 211 MB transcript: 39 MB). Files are
+  read line by line and only the best entry per message id is kept,
+  marshalled, until the last batch (issue #343). Follow-up: a worker per
+  unchanged status line refresh (#344).
+  After a failed upload the worker stops before it reads the transcripts
+  (issue #341): `claude-code-retry.json`, per target like the offsets, holds
+  `{failures, at, delay, offsets}`. The delay is 30 s, doubled per
+  consecutive failure up to 15 min, or a longer `Retry-After` (at most a
+  day). `deferred()` ignores an entry that is malformed, dated in the
+  future (a clock moved back) or whose `offsets.json` existed then and is
+  gone (a replay). A held back `--worker` run by hand exits 1 with a
+  message, like Antigravity's. Only the token run's uploads (batches,
+  contexts, queued statuses) wait and count: the status line's worker
+  reads no transcript and keeps retrying at each refresh.
+  Progress (issue #342): a run reads every changed file first, so the best
+  entry of a message id wins across files, and sends the ids in the order
+  they were first seen. `marks` says which file offsets hold once the first
+  N ids are accepted (at each file's end, and at the line that starts a
+  batch), and `offsets.json` is written after each accepted batch. An id's
+  later entries past such a mark are read and sent again after a cut; the
+  server's update rule makes that a replay. A session's context is
+  reapplied with its last batch, before that batch's offsets are saved.
 - Every collector keeps its progress (`offsets.json`, `codex.json`,
   `opencode.json`, `antigravity.json`; Cursor uses `cursor.db`) per target:
   JSON `{"targets": {"<fp>": {…}}}`, or Cursor's `targets` table.
@@ -89,7 +108,18 @@
   not follow a session's length; offsets in `~/.cache/ai-activity/codex.json`, saved
   as files are accepted (at most every 10 seconds) and when a run ends,
   even cut short by an error or the 15-minute limit; locks `codex.lock` and
-  `codex-waiter.lock`). `Stop` does not fire on rate-limit
+  `codex-waiter.lock`). `Uploads` coalesces rollouts into requests (`BATCH`
+  400 responses, `ROLLOUTS` 100 rollouts, `BODY_LIMIT` 240 KiB, below the
+  server's 256 KB) and moves a rollout's offset only once the request with its
+  last response was accepted; each request carries the context and limits of
+  every rollout it holds a part of (`snapshots`, §5). `Backoff` holds uploads
+  after a failed one, checked once `codex.lock` is held and before the offsets
+  or any rollout are read: 30 s, doubled by each failure in a row up to
+  15 minutes, or a longer valid `Retry-After` (at most a day), per target in
+  `codex-retry.json`, cleared by a success. An invalid entry, or a failure
+  dated in the future (the clock moved back), holds nothing up. A run that has
+  to wait says so on stderr and exits 1, like Antigravity's: on Linux the hook
+  runs the script without a flag, so it cannot be told from a run by hand. `Stop` does not fire on rate-limit
   stops (upstream Codex bug), so `UserPromptSubmit` is the backstop that
   posts the exhausted quota's final snapshot on the next prompt. `SessionEnd`
   flushes remaining rollout lines when the main session closes (possibly
@@ -122,6 +152,16 @@
   of CPU). The query has no index to use (`message.time_updated` has none
   and the database is never altered): every run reads the whole `message`
   table, so its cost grows with the history (budgets below).
+  A failed post is therefore followed by a back-off (issue #331), noted next
+  to the target's offsets as `"retry": {failures, failed_at, retry_at}`:
+  30 s doubling to 15 minutes, or a longer `Retry-After` of at most a day.
+  Runs check it with the lock held, before they open the database, and stop
+  with a stderr line and exit 1 (like Antigravity's deferred uploads, for
+  runs by hand too: deleting `opencode.json` is the way to force one). The
+  first accepted batch removes it. It is ignored when it cannot be right: a
+  failure in the future (the clock moved back), a wait of over a day, or
+  values of another type. Only failed posts count, not an unreadable
+  database. Nothing wakes up when it ends: the next trigger sends the backlog.
   The plugin (`collectors/opencode-plugin.js` →
   `~/.config/opencode/plugins/ai-activity.js`) runs it detached (with
   `python` on Windows, `python3` elsewhere) at OpenCode start and on every
@@ -140,8 +180,9 @@
   1,000 messages in the database; one with something to send under 220 ms +
   2.5 ms per 1,000; a first import under 200 ms + 80 µs per message, with a
   peak RSS under 40 MB + 1.5 KB per message and about 320 bytes sent per
-  message; a failed run costs about what its read costs and saves nothing,
-  and waiting runs use no CPU. Only the `message` table is read (the `part`
+  message; a failed run costs about what its read costs and saves only its
+  back-off, a run during the back-off under 120 ms whatever the history, and
+  waiting runs use no CPU. Only the `message` table is read (the `part`
   table, however large, does not matter).
 - The Cursor collector (`collectors/cursor.py`, copied to
   `~/.cursor/hooks/ai-activity-cursor.py`, run by the `afterAgentResponse`

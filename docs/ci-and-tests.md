@@ -19,7 +19,10 @@ releases every Monday (`schedule`, issue #248). Its `CLI versions` job
 resolves the versions once for every platform; each platform's job runs one
 step per tool (named after it, the others still run when one fails) and
 writes a summary table of tool, installed version and result, with an error
-annotation per failure. A failed scheduled run opens, or comments on, the
+annotation per failure. Claude Code's chat runs in a folder whose trust is
+recorded beforehand under its resolved path (macOS's temporary folder is
+behind a link); if the CLI still shows its folder trust dialog on macOS or
+Windows, the test answers it and logs that it did. A failed scheduled run opens, or comments on, the
 issue "Collector CLI smoke fails against the latest CLIs" (`bug`,
 `collectors`) listing each failing platform and tool; only that `report` job
 gets `issues: write` and `actions: read`. When such a run with the latest
@@ -34,7 +37,7 @@ the new pins on that branch: the required checks show on the PR. Only that
 job gets `contents`, `pull-requests`, `issues` and `actions: write`. No
 secret is used. A weekly Pricing drift workflow (`.github/workflows/pricing-drift.yml`,
 `scripts/pricing-drift.ts`, `shared/pricing-drift.ts`) compares the verified
-rates in `shared/pricing.json` with LiteLLM's list (same provider and model
+rates in effect in `shared/pricing.json` with LiteLLM's list (same provider and model
 only, differences above $0.005 per million tokens, new models in the priced
 lines) and opens or comments on one issue (`enhancement`, `infra`) with the
 official pages to check; it never edits the file and fails without opening an
@@ -89,7 +92,7 @@ server's counts, the browser's visitor id); `test/preview-seed.test.js` the
 preview-only sample data; `test/pricing-drift.test.js` the pricing drift check;
 `test/setup-prompt.test.js` the AI setup prompt, `test/meter.test.js` the quota
 meter levels and `test/cli-env.test.js` the environment the real CLI smoke
-gives the tools. Lists that must follow a source of truth are derived from it
+gives the tools and its handling of Claude Code's folder trust. Lists that must follow a source of truth are derived from it
 (supported tools from `TOOLS`, tools with a quota view from `QUOTA_TOOLS`) and
 `test/widgets.test.js` checks the panel options against them.
 Benchmarks (issue #194): `node scripts/bench/codex.ts` (Linux, Python 3; about

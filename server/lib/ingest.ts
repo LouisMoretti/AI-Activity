@@ -43,6 +43,9 @@ export interface NormalizedContext {
   window_size: number | null;
 }
 
+/** The quotas and context of one session, as observed at measured_at. */
+export type NormalizedSnapshot = Pick<NormalizedBatch, "quotas" | "measured_at" | "context">;
+
 export interface NormalizedBatch {
   tool: string;
   messages: NormalizedMessage[];
@@ -51,6 +54,8 @@ export interface NormalizedBatch {
   /** When the quotas and context were observed (capped at now). */
   measured_at: number;
   context: NormalizedContext | null;
+  /** Those of the batch's other sessions, each with its own time; recorded before the batch's own. */
+  snapshots?: NormalizedSnapshot[];
   /** The payload was one flat event rather than a { messages: [] } batch. */
   single: boolean;
 }
@@ -288,23 +293,11 @@ function toCodexMessage(m: Obj, now: number): NormalizedMessage | null {
   };
 }
 
-/**
- * Normalize a Codex payload (POST /api/ingest/codex): { messages: [...] }
- * read from the rollouts under ~/.codex/sessions, which every Codex front
- * end writes (CLI, exec, IDE extension, desktop app). Rate limits come as
- * Codex reports them (primary / secondary with window_minutes); a cumulative
- * thread total is never stored as usage.
- */
-function normalizeCodex(body: unknown): NormalizedBatch {
-  const src: Obj = isObj(body) ? body : {};
-  const now = nowSec();
-  const single = !Array.isArray(src.messages);
-  const messages: NormalizedMessage[] = [];
-  for (const m of single ? [src] : src.messages as unknown[]) {
-    const msg = isObj(m) && isObj(m.usage) ? toCodexMessage(m, now) : null;
-    if (msg) messages.push(msg);
-  }
+/** Snapshots read from one batch: the collector coalesces at most this many rollouts (ROLLOUTS, collectors/codex.py). */
+const MAX_SNAPSHOTS = 100;
 
+/** The rate limits and context fill of one session, from a payload or one of its snapshots. */
+function codexSnapshot(src: Obj, now: number): NormalizedSnapshot {
   const measuredAt = eventTime(src.occurred_at, now);
   const limits: Obj = isObj(src.rate_limits) ? src.rate_limits : {};
   const quotas = keepCurrent(Object.keys(limits).map((key) => {
@@ -324,8 +317,30 @@ function normalizeCodex(body: unknown): NormalizedBatch {
   const pct = optNum(ctx.used_pct) ??
     (used !== null && size ? Math.min(100, Math.round((used / size) * 1000) / 10) : null);
   const context = contextOf(ctx.session_id, pct, size);
+  return { quotas, measured_at: measuredAt, context };
+}
 
-  return { tool: "codex", messages, quotas, account_ref: accountRef(src), measured_at: measuredAt, context, single };
+/**
+ * Normalize a Codex payload (POST /api/ingest/codex): { messages: [...] }
+ * read from the rollouts under ~/.codex/sessions, which every Codex front
+ * end writes (CLI, exec, IDE extension, desktop app). Rate limits come as
+ * Codex reports them (primary / secondary with window_minutes); a cumulative
+ * thread total is never stored as usage.
+ */
+function normalizeCodex(body: unknown): NormalizedBatch {
+  const src: Obj = isObj(body) ? body : {};
+  const now = nowSec();
+  const single = !Array.isArray(src.messages);
+  const messages: NormalizedMessage[] = [];
+  for (const m of single ? [src] : src.messages as unknown[]) {
+    const msg = isObj(m) && isObj(m.usage) ? toCodexMessage(m, now) : null;
+    if (msg) messages.push(msg);
+  }
+
+  // A batch can hold several sessions: `snapshots` has the others' limits and context.
+  const snapshots = (Array.isArray(src.snapshots) ? src.snapshots : []).filter(isObj)
+    .slice(0, MAX_SNAPSHOTS).map((snapshot) => codexSnapshot(snapshot, now));
+  return { tool: "codex", messages, ...codexSnapshot(src, now), snapshots, account_ref: accountRef(src), single };
 }
 
 /** OpenCode message ids (msg_…), stored with a prefix: they look like Anthropic ids. */

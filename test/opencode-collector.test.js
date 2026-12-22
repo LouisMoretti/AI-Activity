@@ -1,14 +1,15 @@
 // Runs the OpenCode collector (collectors/opencode.py) through its plugin
 // (collectors/opencode-plugin.js), installed as README.md says, against a
 // real server, with a fake OpenCode database in a temporary HOME.
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { test, describe, before, beforeEach, after } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { test, describe, before, beforeEach, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
-import { startServer, req, newDevice, asNewClient, processesGone, tempHome, targetOffsets, recordingServer } from "./helpers.js";
+import { startServer, req, newDevice, asNewClient, processesGone, tempHome, targetOffsets, collectorTarget, recordingServer } from "./helpers.js";
 
 const SCRIPT = fs.readFileSync(new URL("../collectors/opencode.py", import.meta.url), "utf8");
 const PLUGIN = fs.readFileSync(new URL("../collectors/opencode-plugin.js", import.meta.url), "utf8");
@@ -150,15 +151,16 @@ describe("OpenCode collector (plugin from README.md)", () => {
     const latest = db.prepare("SELECT MAX(time_updated) AS t FROM message").get().t;
     assert.ok(await waitFor(() => Object.values(state()).includes(latest)), "the state reaches the last message sent");
     const before = await summary();
-    const file = saved();
+    const offsets = state();
     message("msg_a6", "ses_other", tok(100, 5));
     install("http://127.0.0.1:9");
     try {
       await idle();
-      // The failed run saves nothing: wait until it released the lock, then
-      // the unchanged state means something.
+      // The failed run saves its back-off only: wait until it released the
+      // lock, then the unchanged offsets mean something.
       await collectorsDone();
-      assert.equal(saved(), file);
+      assert.deepEqual(state(), offsets);
+      assert.deepEqual(Object.keys(targetOffsets(statePath(), "http://127.0.0.1:9", key)), ["retry"]);
     } finally {
       install(srv.base); // a failure here must not leave later runs on a dead server
     }
@@ -172,7 +174,7 @@ describe("OpenCode collector (plugin from README.md)", () => {
 
   test("a redirect cannot forward the device bearer key", async () => {
     const before = await summary();
-    const file = saved();
+    const offsets = state();
     message("msg_redirect", "ses_root", tok(20, 2));
     let received = 0;
     const destination = http.createServer((request, response) => {
@@ -181,18 +183,28 @@ describe("OpenCode collector (plugin from README.md)", () => {
     });
     await new Promise((resolve) => destination.listen(0, "127.0.0.1", resolve));
     let redirectStatus = 302;
+    let redirected = 0;
     const source = http.createServer((request, response) => {
+      redirected++;
       response.writeHead(redirectStatus, { Location: `http://127.0.0.1:${destination.address().port}/api/ingest/opencode` });
       response.end();
     });
     await new Promise((resolve) => source.listen(0, "127.0.0.1", resolve));
     try {
-      install(`http://127.0.0.1:${source.address().port}`);
+      const base = `http://127.0.0.1:${source.address().port}`;
+      install(base);
       for (redirectStatus of [301, 302, 303, 307, 308]) {
+        redirected = 0;
         await idle();
         await collectorsDone();
+        assert.equal(redirected, 1, `${redirectStatus} was answered`);
         assert.equal(received, 0, `${redirectStatus} must not forward the key`);
-        assert.equal(saved(), file, `${redirectStatus} must not advance offsets`);
+        assert.deepEqual(state(), offsets);
+        assert.deepEqual(Object.keys(targetOffsets(statePath(), base, key)), ["retry"], `${redirectStatus} must not advance offsets`);
+        // A redirect is a failure too: drop its back-off for the next status.
+        const file = JSON.parse(saved());
+        delete file.targets[collectorTarget(base, key)];
+        fs.writeFileSync(statePath(), JSON.stringify(file));
       }
     } finally {
       install(srv.base);
@@ -288,5 +300,209 @@ describe("OpenCode collector (plugin from README.md)", () => {
     const query = SCRIPT.match(/QUERY = """([\s\S]*?)"""/)[1];
     assert.ok(!/\bpart\b|summary|text|title|path|cwd/.test(query));
     assert.ok(!/SELECT[^"]*\b(title|directory)\b/.test(SCRIPT));
+  });
+});
+
+// Issue #331: after a failed upload, runs stop before reading the database
+// until the back-off passed. Run in the foreground, as by hand or from cron.
+describe("OpenCode collector: back-off after a failed upload", () => {
+  const PYTHON = process.platform === "win32" ? "python" : "python3";
+  const COLLECTOR = fileURLToPath(new URL("../collectors/opencode.py", import.meta.url));
+  const KEY = "ak_backoff";
+  const DAY = 86400;
+  const now = () => Date.now() / 1000;
+  let home, file, base, server, requests, received, answer;
+
+  function database(messages) {
+    const db = new Database(file);
+    db.exec(`CREATE TABLE IF NOT EXISTS session (id text PRIMARY KEY, parent_id text);
+      CREATE TABLE IF NOT EXISTS message (id text PRIMARY KEY, session_id text, time_updated integer, data text)`);
+    for (const [id, updated] of messages) {
+      db.prepare("INSERT INTO message VALUES (?, 'ses', ?, ?)").run(id, updated, JSON.stringify({ role: "assistant",
+        providerID: "anthropic", modelID: "claude-sonnet-5", time: { completed: updated }, tokens: { input: 1, output: 1 } }));
+    }
+    db.close();
+  }
+  const statePath = () => path.join(home, ".cache", "ai-activity", "opencode.json");
+  const state = (url = base) => targetOffsets(statePath(), url, KEY);
+  /** Rewrites this target's back-off, e.g. to one that has passed. */
+  function setRetry(retry) {
+    const all = JSON.parse(fs.readFileSync(statePath(), "utf8"));
+    all.targets[collectorTarget(base, KEY)].retry = retry;
+    fs.writeFileSync(statePath(), JSON.stringify(all));
+  }
+  const pass = () => setRetry({ ...state().retry, failed_at: now() - 2 * DAY, retry_at: now() - 1 });
+  const run = (env = {}) => new Promise((resolve) => {
+    execFile(PYTHON, [COLLECTOR], { windowsHide: true, env: { ...process.env, HOME: home, USERPROFILE: home, OPENCODE_DB: file,
+      AI_ACTIVITY_URL: base, AI_ACTIVITY_KEY: KEY, ...env } }, (error, _stdout, stderr) => resolve({ code: error ? error.code : 0, stderr }));
+  });
+  /** A run that makes one request and fails; the delay it saved. */
+  async function fails(message) {
+    const before = requests;
+    const r = await run();
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, message);
+    assert.equal(requests, before + 1, "one request");
+    const { failed_at: failed, retry_at: until } = state().retry;
+    assert.ok(Math.abs(failed - now()) < 30);
+    return until - failed;
+  }
+  const near = (actual, expected) => assert.ok(Math.abs(actual - expected) < 0.01, `${actual} s, expected ${expected}`);
+
+  /**
+   * A run that stops at the back-off: no request, and it says so. OPENCODE_DB
+   * is a file SQLite cannot read, so one that got to the database would fail
+   * with another message.
+   */
+  async function isDeferred() {
+    const garbage = path.join(home, "garbage.db");
+    fs.writeFileSync(garbage, "not a database, ".repeat(100));
+    const before = requests;
+    const saved = fs.readFileSync(statePath(), "utf8");
+    const r = await run({ OPENCODE_DB: garbage });
+    assert.equal(r.code, 1, "never a silent success");
+    assert.match(r.stderr, /the last upload failed; next try in \d+ s/);
+    assert.equal(requests, before);
+    assert.equal(fs.readFileSync(statePath(), "utf8"), saved, "a skipped run neither extends nor clears it");
+  }
+
+  beforeEach(async () => {
+    home = tempHome("ai-activity-opencode-backoff-");
+    file = path.join(home, "opencode.db");
+    database([["msg_1", START], ["msg_2", START + 1]]);
+    requests = 0;
+    received = [];
+    answer = () => [200];
+    server = http.createServer(async (request, response) => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const [status, headers] = answer(++requests);
+      if (status === 200) received.push(...JSON.parse(body).messages.map((m) => m.message_id));
+      response.writeHead(status, headers);
+      response.end("{}");
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${server.address().port}`;
+  });
+  afterEach(async () => {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  test("5xx: 30 s, doubling to 15 minutes, then everything is sent once and the back-off is cleared", async () => {
+    answer = () => [500];
+    for (const expected of [30, 60, 120, 240, 480, 900, 900]) {
+      near(await fails(/HTTP Error 500/), expected);
+      assert.deepEqual(Object.keys(state()), ["retry"], "no progress saved");
+      if (expected === 30) await isDeferred();
+      pass();
+    }
+    answer = () => [200];
+    assert.equal((await run()).code, 0);
+    assert.deepEqual(received, ["msg_1", "msg_2"]);
+    assert.equal(state().retry, undefined);
+    assert.equal((await run()).code, 0);
+    assert.deepEqual(received, ["msg_1", "msg_2"], "nothing twice");
+    database([["msg_3", START + 2]]);
+    answer = () => [500];
+    near(await fails(/HTTP Error 500/), 30); // starts over after a success
+  });
+
+  test("429 without Retry-After, or with an invalid or shorter one, backs off for 30 s", async () => {
+    for (const value of [undefined, "", "soon", "-5", "1e9", "nan", "7", new Date(Date.now() - 60_000).toUTCString()]) {
+      answer = () => [429, value === undefined ? {} : { "retry-after": value }];
+      near(await fails(/HTTP Error 429/), 30);
+      await isDeferred();
+      fs.rmSync(statePath());
+    }
+  });
+
+  test("a longer Retry-After is honored, in seconds or as a date, for at most a day", async () => {
+    for (const [status, value, expected] of [[429, "45", 45], [503, "3600", 3600], [429, "99999999999", DAY]]) {
+      answer = () => [status, { "retry-after": value }];
+      near(await fails(new RegExp(`HTTP Error ${status}`)), expected);
+      await isDeferred();
+      fs.rmSync(statePath());
+    }
+    answer = () => [429, { "retry-after": new Date(Date.now() + 1800_000).toUTCString() }];
+    const delay = await fails(/HTTP Error 429/);
+    assert.ok(delay > 1700 && delay <= 1800, `${delay} s`);
+    // It does not count as more than one failure.
+    pass();
+    answer = () => [429];
+    near(await fails(/HTTP Error 429/), 60);
+  });
+
+  test("connection refused backs off for that server only", async () => {
+    const dead = "http://127.0.0.1:9";
+    const r = await run({ AI_ACTIVITY_URL: dead });
+    assert.equal(r.code, 1);
+    const { failed_at: failed, retry_at: until, failures } = state(dead).retry;
+    near(until - failed, 30);
+    assert.equal(failures, 1);
+    assert.match((await run({ AI_ACTIVITY_URL: dead })).stderr, /next try in/);
+    assert.equal((await run()).code, 0, "another server is not held up");
+    assert.deepEqual(received, ["msg_1", "msg_2"]);
+    assert.equal(state(dead).retry.failures, 1, "and its success clears only its own");
+  });
+
+  test("a failure after accepted batches keeps their progress", async () => {
+    const ids = Array.from({ length: 500 }, (_, i) => `msg_more_${i}`);
+    database(ids.map((id, i) => [id, START + 10 + i]));
+    answer = (n) => [n === 1 ? 200 : 503];
+    assert.equal((await run()).code, 1);
+    assert.equal(received.length, 400);
+    assert.equal(state()[file], START + 10 + 397);
+    near(state().retry.retry_at - state().retry.failed_at, 30);
+    await isDeferred();
+    pass();
+    answer = () => [200];
+    assert.equal((await run()).code, 0);
+    assert.deepEqual(received, ["msg_1", "msg_2", ...ids], "each message once, in order");
+  });
+
+  test("a database that cannot be read is not a failed upload", async () => {
+    fs.writeFileSync(file, "not a database, ".repeat(100));
+    const r = await run();
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /not a database/);
+    assert.ok(!fs.existsSync(statePath()));
+  });
+
+  test("a corrupt or future back-off blocks nothing, and deleting the file clears a valid one", async () => {
+    answer = () => [500];
+    await fails(/HTTP Error 500/);
+    const t = now();
+    const bad = [null, 7, "x", [], {}, { retry_at: t + 60 }, { failed_at: t }, { failed_at: "0", retry_at: "9" },
+      { failed_at: true, retry_at: t + 60 }, { failed_at: null, retry_at: t + 60 }, { failed_at: t, retry_at: t + 10 * DAY },
+      // The clock moved back since: the failure is in the future.
+      { failed_at: t + 3600, retry_at: t + 3630, failures: 1 }];
+    for (const retry of bad) {
+      setRetry(retry);
+      near(await fails(/HTTP Error 500/), retry?.failures === 1 ? 60 : 30);
+    }
+    for (const failures of [-3, 1.5, "9", null, true]) {
+      setRetry({ failed_at: t - 60, retry_at: t - 30, failures });
+      near(await fails(/HTTP Error 500/), 30);
+    }
+    setRetry({ failed_at: t - 60, retry_at: t - 30, failures: 1e15 });
+    near(await fails(/HTTP Error 500/), 900);
+    // NaN, Infinity and huge integers are JSON to Python.
+    for (const value of ["NaN", "Infinity", "-Infinity", "1" + "0".repeat(400), "-1" + "0".repeat(400)]) {
+      for (const [failed, until] of [[value, value], [String(t - 1), value], [value, String(t - 1)]]) {
+        fs.writeFileSync(statePath(), `{"targets": {"${collectorTarget(base, KEY)}": {"retry": {"failed_at": ${failed}, "retry_at": ${until}, "failures": ${value}}}}}`);
+        await fails(/HTTP Error 500/);
+      }
+    }
+    for (const text of ["", "{", "[]", '{"targets": 3}']) {
+      fs.writeFileSync(statePath(), text);
+      near(await fails(/HTTP Error 500/), 30);
+    }
+    await isDeferred();
+    fs.rmSync(statePath());
+    answer = () => [200];
+    assert.equal((await run()).code, 0);
+    assert.deepEqual(received, ["msg_1", "msg_2"]);
   });
 });
