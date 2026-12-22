@@ -741,8 +741,10 @@ async function scanFixture() {
   const add = (name, records, steps = []) => {
     const db = new Database(path.join(dir, name + ".db"));
     db.exec("CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps(idx INTEGER PRIMARY KEY, metadata BLOB)");
-    for (const [i, blob] of records.entries()) db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(i + 1, blob);
-    for (const [i, blob] of steps.entries()) db.prepare("INSERT INTO steps VALUES (?, ?)").run(i + 1, blob);
+    db.transaction(() => {
+      for (const [i, blob] of records.entries()) db.prepare("INSERT INTO gen_metadata VALUES (?, ?)").run(i + 1, blob);
+      for (const [i, blob] of steps.entries()) db.prepare("INSERT INTO steps VALUES (?, ?)").run(i + 1, blob);
+    })();
     db.close();
   };
   const statePath = path.join(home, ".cache", "ai-activity", "antigravity.json");
@@ -1028,7 +1030,7 @@ test("first HTTP failure stops sources and quota probing; Retry-After delays ret
   try {
     f.add("first", Array.from({ length: 250 }, (_, i) => generation(`response${i}`)));
     f.add("second", [generation("other")]);
-    const setup = `import urllib.error\nimport urllib.request\nopen_original = urllib.request.OpenerDirector.open\ncalls = 0\ndef fail_second(self, *args, **kwargs):\n global calls\n calls += 1\n if calls == 2:\n  raise urllib.error.HTTPError('redacted', 429, 'limited', {'Retry-After': '120'}, None)\n return open_original(self, *args, **kwargs)\nurllib.request.OpenerDirector.open = fail_second\nm.os.environ['AI_ACTIVITY_ANTIGRAVITY_QUOTAS'] = '1'\nm.read_quotas = lambda: (_ for _ in ()).throw(AssertionError('quota probe after upload failure'))\n`;
+    const setup = `m.MAX_BATCH_ROWS = 200\nimport urllib.error\nimport urllib.request\nopen_original = urllib.request.OpenerDirector.open\ncalls = 0\ndef fail_second(self, *args, **kwargs):\n global calls\n calls += 1\n if calls == 2:\n  raise urllib.error.HTTPError('redacted', 429, 'limited', {'Retry-After': '120'}, None)\n return open_original(self, *args, **kwargs)\nurllib.request.OpenerDirector.open = fail_second\nm.os.environ['AI_ACTIVITY_ANTIGRAVITY_QUOTAS'] = '1'\nm.read_quotas = lambda: (_ for _ in ()).throw(AssertionError('quota probe after upload failure'))\n`;
     assert.equal((await f.collect(setup)).code, 1);
     assert.equal(f.accepted.size, 200);
     assert.equal(f.batches.length, 1);
@@ -1200,6 +1202,59 @@ test("a new row sharing its step with a row not read again stays undated", async
     edit(f, "shared", "INSERT INTO gen_metadata VALUES (2, ?)", shared("second"));
     assert.match((await f.collect()).err, /1 metadata rows unavailable/);
     assert.deepEqual([...f.accepted.keys()], ["shared:first"]);
+  } finally { await f.close(); }
+});
+
+test("many small conversations share requests within the server's row and body limits", async () => {
+  const f = await scanFixture();
+  try {
+    for (let i = 0; i < 30; i++) f.add(`c${i}`, Array.from({ length: 10 }, (_, j) => generation(`r${j}`)));
+    assert.equal((await f.collect()).code, 0);
+    assert.deepEqual(f.batches.map(b => b.length), [300], "one request for 30 databases");
+    assert.equal(f.accepted.size, 300);
+    assert.ok(Object.values(f.state().files).every(e => e.stamp && Object.keys(e.sent).length === 10));
+    // Longest ids and a long model: the body, not the row count, is the limit.
+    const long = (i) => `${i}`.padEnd(200, "x");
+    f.add("y".repeat(200), Array.from({ length: 900 }, (_, i) => generation(long(i), { model: "m".repeat(300) })));
+    f.batches.length = 0;
+    assert.equal((await f.collect()).code, 0);
+    assert.equal(f.batches.flat().length, 900);
+    for (const b of f.batches) assert.ok(JSON.stringify({ messages: b }).length < 230 * 1024);
+  } finally { await f.close(); }
+});
+
+test("a refusal midway completes only the databases accepted in full; the rest is sent once", async () => {
+  const f = await scanFixture();
+  try {
+    for (const name of ["a", "b", "c", "d"]) f.add(name, Array.from({ length: 4 }, (_, i) => generation(`${name}${i}`)));
+    // Requests of 6 rows: a+b, b+c, c+d. The second one is refused.
+    const batch = "m.MAX_BATCH_ROWS = 6\n";
+    const refuse = batch + "upload = m.upload\ncalls = [0]\ndef second(*args):\n calls[0] += 1\n if calls[0] == 2: raise OSError('refused')\n return upload(*args)\nm.upload = second\n";
+    assert.equal((await f.collect(refuse)).code, 1);
+    assert.deepEqual(f.batches.map(b => b.map(e => e.response_id)), [["a0", "a1", "a2", "a3", "b0", "b1"]]);
+    const entries = Object.values(f.state().files);
+    const holding = (id) => entries.find(e => id in e.sent);
+    assert.ok(holding("a0").stamp && holding("a0").rows);
+    assert.deepEqual(Object.keys(holding("b0").sent), ["b0", "b1"]);
+    assert.ok(!holding("b0").stamp && !holding("b0").rows, "b is not complete");
+    assert.equal(entries.filter(e => e.stamp).length, 1);
+    assert.equal((await f.collect(batch)).code, 0);
+    assert.deepEqual(f.batches.map(b => b.length), [6, 6, 4]);
+    assert.equal(new Set(f.batches.flat().map(e => e.response_id)).size, 16, "no response lost or sent twice");
+    const calls = f.batches.length;
+    assert.equal((await f.collect(batch)).code, 0); assert.equal(f.batches.length, calls);
+  } finally { await f.close(); }
+});
+
+test("a source that fails unexpectedly does not hold back the pending rows of the others", async () => {
+  const f = await scanFixture();
+  try {
+    f.add("a", [generation("one")]); f.add("b", [generation("two")]);
+    const setup = "original = m.file_stamp\ndef denied(path):\n if path.stem == 'b': raise PermissionError('denied')\n return original(path)\nm.file_stamp = denied\n";
+    assert.equal((await f.collect(setup)).code, 1);
+    assert.deepEqual([...f.accepted.keys()], ["a:one"]);
+    assert.equal((await f.collect(setup)).code, 1); assert.equal(f.batches.length, 1, "and they are recorded");
+    assert.equal((await f.collect()).code, 0); assert.equal(f.accepted.size, 2);
   } finally { await f.close(); }
 });
 

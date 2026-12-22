@@ -628,11 +628,15 @@ What it does:
   tokens, are sent. Checkpoints in `~/.cache/ai-activity/antigravity.json`
   hold, per server and device key and per conversation (hashed path), that
   stamp, those digests and the output tokens
-  accepted per response id; a batch is recorded only once accepted, and
-  deleted conversations are forgotten. A new collector version reads every
+  accepted per response id; deleted conversations are forgotten. A new collector version reads every
   database in full once. A malformed checkpoint file starts
   over (the server deduplicates the replay); removing it replays history
   too. Switching server or device key automatically starts a new import.
+- Pending responses of all conversations share requests of up to 1,000
+  responses and 200 KB (the server takes 256 KB). Each response is recorded
+  once accepted, and a conversation's stamp and digests only once all of its
+  responses were, so a refusal midway loses nothing and the next run sends
+  only the rest.
 - A busy (locked) database fails the run and is read again next time. Any
   other unreadable or unsupported database (not SQLite, another layout, a
   WAL database whose `-shm` file cannot be created) is skipped with a

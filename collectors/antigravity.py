@@ -698,12 +698,17 @@ _opener = None
 
 def opener():
     # build_opener() loads the system CA certificates (about 30 ms of CPU and a
-    # 200+ KB read, even for an http URL) and each upload is one request per
-    # database: build it once per process (issue #244).
+    # 200+ KB read, even for an http URL): build it once per process (issue #244).
     global _opener
     if _opener is None:
         _opener = urllib.request.build_opener(NoRedirect)
     return _opener
+
+
+# One request stays below the server's 256 KB body limit. A response takes about
+# 200 bytes, so 100,000 of them fit in the server's burst of 300 requests.
+MAX_BATCH_ROWS = 1000
+MAX_BATCH_BYTES = 200 * 1024
 
 
 def upload(payload, state, retry_key):
@@ -737,6 +742,45 @@ def upload(payload, state, retry_key):
         raise ValueError("server did not accept every metadata entry")
     state.pop(retry_key, None)
     report_update(result)
+
+
+class Uploads:
+    """Pending responses of any number of databases, sent in shared requests.
+
+    A database's stamp and row digests are recorded by the request that holds
+    its last pending response, so only once all of them were accepted. The
+    responses accepted before that are recorded one by one ("sent"), as a
+    refusal midway must not send them again.
+    """
+
+    def __init__(self, state):
+        self.state = state
+        self.queue = []  # (checkpoint entry, row, what to record in the entry with it)
+        self.size = 0
+        self.accepted = False
+        self.refused = False
+
+    def add(self, entry, rows, done):
+        if not rows:
+            entry.update(done)
+        for i, row in enumerate(rows, 1):
+            size = len(json.dumps(row)) + 2  # ASCII, plus the separator
+            if self.queue and (len(self.queue) >= MAX_BATCH_ROWS or self.size + size > MAX_BATCH_BYTES):
+                self.flush()
+            self.queue.append((entry, row, done if i == len(rows) else None))
+            self.size += size
+
+    def flush(self):
+        if not self.queue:
+            return
+        self.refused = True  # until accepted: whatever goes wrong ends the pass
+        upload({"messages": [row for _, row, _ in self.queue]}, self.state, "upload_retry_at")
+        self.refused, self.accepted = False, True
+        for entry, row, done in self.queue:
+            entry["sent"][row["response_id"]] = row["usage"]["output_tokens"]
+            if done:
+                entry.update(done)
+        self.queue, self.size = [], 0
 
 
 def report_update(answer):
@@ -789,7 +833,10 @@ def collect_tokens(state_path):
                               and isinstance(files[name].get("sent"), dict)
                               and all(type(n) is int for n in files[name]["sent"].values())}
     failed = False
-    try:
+    uploads = Uploads(state)
+
+    def scan():
+        nonlocal failed
         for name, path in sources:
             # A stamp taken before the read and stored once all of it was
             # accepted: a write during the read makes the next run read again.
@@ -830,20 +877,26 @@ def collect_tokens(state_path):
             sent = entry["sent"]
             pending = [row for _, row in best.values()
                        if row["usage"]["output_tokens"] > sent.get(row["response_id"], -1)]
-            for i in range(0, len(pending), 200):
-                # Network/HTTP/acceptance errors end the pass; what this
-                # batch holds is sent again next run.
-                batch = pending[i:i + 200]
-                upload({"messages": batch}, state, "upload_retry_at")
-                can_save = True
-                sent.update((row["response_id"], row["usage"]["output_tokens"]) for row in batch)
-            # Every response now in the database was accepted. A full read also
-            # forgets the removed ones; otherwise the rows not parsed keep theirs.
+            # A full read forgets the responses that are gone; otherwise the
+            # rows not parsed keep theirs.
             if not known:
-                entry["sent"] = {rid: sent[rid] for rid in best}
-            entry.update(stamp=before, rows=base64.b64encode(b"".join(settled)).decode(), version=VERSION)
+                entry["sent"] = {rid: sent[rid] for rid in best if rid in sent}
+            # Network/HTTP/acceptance errors end the pass; what was not
+            # accepted is sent again next run.
+            uploads.add(entry, pending, {"stamp": before, "version": VERSION,
+                                         "rows": base64.b64encode(b"".join(settled)).decode()})
+
+    try:
+        try:
+            scan()
+        except Exception:
+            # One unreadable source must not hold back what the others had pending.
+            if not uploads.refused:
+                uploads.flush()
+            raise
+        uploads.flush()
     finally:
-        if can_save or "upload_retry_at" in state:
+        if can_save or uploads.accepted or "upload_retry_at" in state:
             save_state(state_path, stored)
     return failed
 

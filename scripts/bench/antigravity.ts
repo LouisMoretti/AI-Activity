@@ -601,7 +601,7 @@ async function main() {
   if (want("drain") && !QUICK) {
     out("## First import of a large history through the server's rate limits");
     out();
-    out("1,000 databases × 100 rows: the collector sends one request per database (at most 200 rows each), and the server allows 300 requests per device key and tool in a burst, refilling 5 per second (§5). Runs are repeated, 1.2 s apart, until one exits 0 or 150 runs have been made (a hook per turn would do the same).");
+    out("1,000 databases × 100 rows: the collector fills shared requests (up to 1,000 rows and 200 KB; one request per database, at most 200 rows, before v7), and the server allows 300 requests per device key and tool in a burst, refilling 5 per second (§5). Runs are repeated, 1.2 s apart, until one exits 0 or 150 runs have been made (a hook per turn would do the same).");
     out();
     await real();
     proxy.mode = { kind: "real" };
@@ -616,7 +616,7 @@ async function main() {
       if (runs.at(-1)!.rc !== 0) await sleep(1200);
     } while (runs.at(-1)!.rc !== 0 && runs.length < LIMIT);
     const t = await summary();
-    const shown = [0, 1, 2, runs.length - 1].filter((v, i, a) => v >= 0 && a.indexOf(v) === i);
+    const shown = [0, 1, 2, runs.length - 1].filter((v, i, a) => v < runs.length && a.indexOf(v) === i);
     table(["run", "wall ms", "CPU ms", "peak RSS MB", "requests", "events stored so far", "exit"],
       shown.map((i) => [String(i + 1), num(runs[i].wall), num(runs[i].cpu), num(runs[i].rss, 1), String(runs[i].requests), String(accepted[i]), String(runs[i].rc)]));
     const later = runs.slice(1, -1);
@@ -631,11 +631,11 @@ async function main() {
     out();
     const d = ds.m();
     const hooks = QUICK ? 50 : 100;
-    out(`${hooks} \`--hook\` invocations, one every 20 ms, during a first import of ${d.dbs * d.rows} rows through a stub that takes 150 ms per request (one request per database: ${d.dbs} requests, about ${num(d.dbs * 0.15, 0)} s of waiting). A sampler lists the processes running this home's collector every 20 ms.`);
+    out(`${hooks} \`--hook\` invocations, one every 20 ms, during a first import of ${d.dbs * d.rows} rows through a stub that takes 1.5 s per request (about 10 requests of up to 200 KB; before v7 one per database: ${d.dbs}). A sampler lists the processes running this home's collector every 20 ms.`);
     out();
     const rowsOut: string[][] = [];
     for (let rep = 0; rep < Math.min(REPEATS, 5); rep++) {
-      proxy.mode = { kind: "delay", ms: 150 };
+      proxy.mode = { kind: "delay", ms: 1500 };
       const h = makeHome("burst", d, url);
       proxy.reset();
       let peak = 0, peakRss = 0, longLived = 0;
@@ -676,14 +676,14 @@ async function main() {
     out("## Slow, unavailable, refusing and stuck servers");
     out();
     const d = ds.s();
-    out(`Dataset: ${d.dbs} databases × ${d.rows} rows (one request per database: ${d.dbs} requests). Foreground passes; the exit code is what the hook worker would report (1 = retry on the next run).`);
+    out(`Dataset: ${d.dbs} databases × ${d.rows} rows (a single request of about 200 KB; before v7 one per database). Foreground passes; the exit code is what the hook worker would report (1 = retry on the next run).`);
     out();
     const rowsOut: string[][] = [];
     const add = (label: string, runs: Run[], note = "") => rowsOut.push([...line(label, runs), note]);
     // Healthy and slow
     add("healthy (ack)", await repeat(REPEATS, () => run(makeHome("f-ack", d, url))));
     proxy.mode = { kind: "delay", ms: 1000 };
-    add("slow: 1 s per request", await repeat(REPEATS, () => run(makeHome("f-slow", d, url))), `${d.dbs} requests in series`);
+    add("slow: 1 s per request", await repeat(REPEATS, () => run(makeHome("f-slow", d, url))), "requests in series");
     // Refusing connections
     {
       const port = await freePort();

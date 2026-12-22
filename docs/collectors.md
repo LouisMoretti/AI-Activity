@@ -196,7 +196,10 @@
   ambiguous when two responses share it, one of which may be in a row that was
   not parsed: the rows and `steps` containing the step id's bytes are decoded
   to tell, so the dates are those of a full read. Digests written by another
-  `VERSION` are ignored. The
+  `VERSION` are ignored. Pending rows of all databases share requests
+  (`Uploads`, issue #348: 1,000 rows, 200 KB); `stamp` and `rows` are
+  recorded by the request that holds the database's last pending row, `sent`
+  by each accepted one, so a refusal midway resends nothing accepted. The
   opt-in quota probe has `antigravity-quota.json` and
   `antigravity-quota.lock` (§5).
 - One-command install: `GET /install.sh` and `GET /install.ps1` (no
