@@ -54,6 +54,18 @@
     },
     {
       "provider": "anthropic",
+      "models": ["claude-opus-5-6"],
+      "standard": {
+        "rates": {"input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5, "cacheWrite1h": 8}
+      },
+      "fast": {
+        "rates": {"input": 8, "output": 40, "cacheRead": 0.4, "cacheWrite": 10, "cacheWrite1h": 16}
+      },
+      "usMultiplier": 1.1,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    {
+      "provider": "anthropic",
       "models": ["claude-opus-5-5"],
       "standard": {
         "rates": {"input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5, "cacheWrite1h": 8}
@@ -99,6 +111,15 @@
       "standard": {
         "rates": {"input": 15, "output": 75, "cacheRead": 1.5, "cacheWrite": 18.75, "cacheWrite1h": 30}
       },
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    {
+      "provider": "anthropic",
+      "models": ["claude-sonnet-5-6"],
+      "standard": {
+        "rates": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5, "cacheWrite1h": 4}
+      },
+      "usMultiplier": 1.1,
       "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     {

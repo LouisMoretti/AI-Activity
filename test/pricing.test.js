@@ -85,6 +85,21 @@ describe("Anthropic rates", () => {
       16 + 80 + 0.4 + 20 + 32);
   });
 
+  test("Opus 5.6 and Sonnet 5.6: every published rate since launch, no fast rate for Sonnet (#357)", () => {
+    const launch = Date.parse("2026-12-21T12:00:00Z") / 1000;
+    const all = { input: M, output: M, cache_read: M, cache_write: 2 * M, cache_write_1h: M };
+    const opus = { model: "claude-opus-5-6", ...all };
+    const sonnet = { model: "claude-sonnet-5-6", ...all };
+    close(usd(opus, launch), 4 + 20 + 0.2 + 5 + 8);
+    close(usd({ ...opus, service_tier: "fast" }, launch), 8 + 40 + 0.4 + 10 + 16);
+    close(usd({ ...opus, inference_geo: "us" }, launch), (4 + 20 + 0.2 + 5 + 8) * 1.1);
+    close(usd({ ...opus, band: contextBandOf(900_000) }, launch), 4 + 20 + 0.2 + 5 + 8);
+    close(usd(sonnet, launch), 2 + 10 + 0.1 + 2.5 + 4);
+    close(usd({ ...sonnet, inference_geo: "us" }, launch), (2 + 10 + 0.1 + 2.5 + 4) * 1.1);
+    assert.equal(usd({ ...sonnet, service_tier: "fast" }, launch), null);
+    assert.equal(priceGroup(group(sonnet, launch)).fallback, false);
+  });
+
   test("a tier the tool never records as standard is unpriced", () => {
     assert.equal(usd({ service_tier: "priority", input: M }), null);
     close(usd({ service_tier: "standard", input: M }), 4);
