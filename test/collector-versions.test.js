@@ -31,7 +31,7 @@ const FILES = {
  */
 const RECORDED = {
   cursor: { version: 3, sha256: "0891a29c256fbc25c83f42bccd66ef72d1763876906cb34181d9223faf9383e9" },
-  "claude-code": { version: 6, sha256: "21c7ebad3ec15ec22ad499b532995cc9be94839a1ed2615af3bdd7e7cec98796" },
+  "claude-code": { version: 6, sha256: "c7e902aa40c5f69b5af2ec61b3624aae13f6218980969dc7e590a1632073a4a5" },
   codex: { version: 4, sha256: "efba1385c446ffb79b2f9407fd1971d39ce53b2d6a7f2edc6e088b5e922cd7b0" },
   antigravity: { version: 6, sha256: "ae96759543d13daae8f3c33b539edeaa00ebd06ad9d873a5f87873d4fd5d791b" },
   opencode: { version: 3, sha256: "d451f962f872e87818cb8a3465e283b0331879e603b5353050e1d9203e0fd456" },

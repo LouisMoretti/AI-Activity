@@ -75,7 +75,9 @@ import datetime
 import errno
 import glob
 import hashlib
+import itertools
 import json
+import marshal
 import signal
 import threading
 import time
@@ -140,22 +142,30 @@ def utc_offset(ts):
     return time.localtime(ts).tm_gmtoff // 60
 
 
+def lines(path, offset):
+    """The complete lines of a file from that offset, one at a time in memory."""
+    with open(path, "rb") as f:
+        f.seek(offset)
+        for line in f:
+            if not line.endswith(b"\n"):
+                return  # still being written: read again once complete
+            yield line
+
+
 def read(path, offset, best, marks):
     """Adds one transcript's messages from that offset to best and marks.
 
-    best is {message id: (rank, entry)}, one entry per id across all files,
-    in the order the ids were first seen: that is the order they are sent
-    in. marks is [(count, path, offset)]: once the first `count` ids of best
-    are accepted, everything this file holds before that offset was sent."""
-    with open(path, "rb") as f:
-        f.seek(offset)
-        data = f.read()
-    end = data.rfind(b"\n") + 1  # never read a line still being written
+    best is {message id: (rank, session id, marshalled entry)}, one entry per id
+    across all files, in the order the ids were first seen: that is the
+    order they are sent in. They stay in memory until the last batch, as
+    bytes because those take a fraction of what the objects do. marks is
+    [(count, path, offset)]: once the first `count` ids of best are
+    accepted, everything this file holds before that offset was sent."""
     main_file = os.path.basename(path)[:-len(".jsonl")]
-    start = following = offset
-    for line in data[:end].split(b"\n"):
-        start, following = following, following + len(line) + 1
-        for o in objects(line.decode("utf-8", "replace")):
+    end = offset
+    for line in lines(path, offset):
+        start, end = end, end + len(line)
+        for o in objects(line[:-1].decode("utf-8", "replace")):
             if not isinstance(o, dict) or o.get("type") != "assistant":
                 continue
             m, t = o.get("message"), when(o.get("timestamp"))
@@ -179,7 +189,7 @@ def read(path, offset, best, marks):
                     marks.append((len(best), path, start))
             elif rank < best[m["id"]][0]:
                 continue
-            best[m["id"]] = (rank, {
+            best[m["id"]] = (rank, sys.intern(str(o.get("sessionId"))), marshal.dumps({
                 "message_id": m["id"],
                 "session_id": o.get("sessionId"),
                 "model": m.get("model"),
@@ -187,8 +197,8 @@ def read(path, offset, best, marks):
                 "utc_offset_min": utc_offset(t),
                 "usage": usage,
                 **{k: u[k] for k in PRICING if isinstance(u.get(k), str)},
-            })
-    marks.append((len(best), path, offset + end))
+            }))
+    marks.append((len(best), path, end))
 
 
 def post(body):
@@ -457,32 +467,44 @@ def send():
     path = os.path.join(CACHE, "offsets.json")
     try:
         with open(path) as f:
-            state, offsets = for_target(first_dict(f.read()))
+            saved = first_dict(f.read())
     except OSError:
-        state, offsets = for_target({})
+        saved = {}
+    state, offsets = for_target(saved)
+    # Written only when something moved, or when the targets themselves
+    # changed (a new one, or another one now used last): the file grows with
+    # the number of transcripts, and most hooks find nothing new.
+    known = saved.get("targets")
+    changed = not isinstance(known, dict) or list(known.items()) != list(state["targets"].items())
+    del saved, known
     best, marks = {}, []
     for f in glob.glob(os.path.join(HOME, ".claude", "projects", "**", "*.jsonl"), recursive=True):
         size = os.path.getsize(f)
         if size == offsets.get(f):
             continue
-        saved = offsets.get(f, 0)
-        read(f, saved if isinstance(saved, int) and saved <= size else 0, best, marks)
-    messages = [entry for _, entry in best.values()]
+        start = offsets.get(f, 0)
+        read(f, start if isinstance(start, int) and start <= size else 0, best, marks)
     # The batch holding a session's last message: its context goes after that one.
-    ends = {m["session_id"]: i // BATCH for i, m in enumerate(messages)}
+    ends = {session: i // BATCH for i, (_, session, _) in enumerate(best.values())}
+    messages = (entry for _, _, entry in best.values())
     marks = iter(marks)
     mark = next(marks, None)
-    for i in range(0, max(len(messages), 1), BATCH):  # one pass without messages: offsets only
-        if messages:
-            attempt(post, {"messages": messages[i:i + BATCH], "occurred_at": int(time.time())})
+    for i in range(0, max(len(best), 1), BATCH):  # one pass without messages: offsets only
+        batch = [marshal.loads(entry) for entry in itertools.islice(messages, BATCH)]
+        if batch:
+            attempt(post, {"messages": batch, "occurred_at": int(time.time())})
             reapply_contexts({session for session, last in ends.items() if last == i // BATCH})
         while mark and mark[0] <= i + BATCH:
-            offsets[mark[1]] = mark[2]
+            if offsets.get(mark[1]) != mark[2]:
+                offsets[mark[1]] = mark[2]
+                changed = True
             mark = next(marks, None)
-        # Written whole, then renamed: a run killed here keeps the previous ones.
-        with open(path + ".tmp", "w") as out:
-            out.write(json.dumps(state))
-        os.replace(path + ".tmp", path)
+        if changed:
+            # Written whole, then renamed: a run killed here keeps the previous ones.
+            with open(path + ".tmp", "w") as out:
+                out.write(json.dumps(state))
+            os.replace(path + ".tmp", path)
+            changed = False
     attempt(drain_status)
 
 

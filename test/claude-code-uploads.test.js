@@ -313,4 +313,46 @@ describe("Claude Code collector: failed and interrupted uploads", () => {
     answer = () => [200];
     assert.deepEqual((await run()).bodies.map((b) => b.messages?.length ?? b.context), [100, context]);
   });
+
+  test("a transcript is read in the memory of its longest line, not of the whole file", async () => {
+    // 24 MB: 200 messages among 3,000 other lines of 8 KB.
+    const other = JSON.stringify({ type: "user", message: { content: "x".repeat(8000) } }) + "\n";
+    const file = write("s.jsonl", Array.from({ length: 200 }, (_, i) => entry(`msg_${i}`, 5) + other.repeat(15)).join(""));
+    const { stderr, stdout } = await new Promise((resolve) => execFile(PYTHON, ["-c", `
+import importlib.util, sys, tracemalloc
+spec = importlib.util.spec_from_file_location("collector", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+best, marks = {}, []
+tracemalloc.start()
+m.read(sys.argv[2], 0, best, marks)
+print(len(best), marks[-1][2], tracemalloc.get_traced_memory()[1])
+`, SCRIPT, file], { windowsHide: true }, (_, stdout, stderr) => resolve({ stdout, stderr })));
+    const [count, end, peak] = stdout.trim().split(" ").map(Number);
+    assert.equal(count, 200, stderr);
+    assert.equal(end, fs.statSync(file).size);
+    assert.ok(peak < 2e6, `${peak} bytes at the peak for a ${end}-byte file`);
+  });
+
+  test("unchanged offsets are not written again, a target used again is", async () => {
+    write("s.jsonl", entry("msg_a", 1));
+    write("partial.jsonl", entry("msg_b", 1) + entry("msg_c", 1).trimEnd());
+    write("empty.jsonl", "");
+    assert.equal((await run()).code, 0);
+    // The same content written another way: any write would show.
+    const pretty = () => {
+      const text = JSON.stringify(JSON.parse(fs.readFileSync(cache("offsets.json"), "utf8")), null, 2);
+      fs.writeFileSync(cache("offsets.json"), text);
+      return text;
+    };
+    const text = pretty();
+    assert.deepEqual((await run()).batches, []);
+    assert.equal(fs.readFileSync(cache("offsets.json"), "utf8"), text);
+    // Kept targets are the most recently used ones, sent to or not.
+    await run(base + "/other");
+    pretty();
+    await run();
+    const targets = Object.keys(JSON.parse(fs.readFileSync(cache("offsets.json"), "utf8")).targets);
+    assert.deepEqual(targets, [collectorTarget(base + "/other", KEY), collectorTarget(base, KEY)]);
+  });
 });

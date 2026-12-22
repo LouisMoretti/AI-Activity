@@ -27,14 +27,16 @@
   not measured): hook or status line command ≤ 100 ms median, ≤ 150 ms
   worst, ≤ 100 CPU-ms, ≤ 25 MB (measured 65-73 ms, 16 MB); a run with
   nothing new ≤ 0.2 CPU-s up to 500 transcript files (≤ 0.6 s at 5,000;
-  the offsets file is rewritten each time), no request, ≤ 30 MB (0.09-0.12
+  the offsets file is written only when something moved), no request, ≤ 30 MB (0.09-0.12
   s, 20 MB); a few new messages ≤ 0.3 CPU-s and one request (0.17-0.21 s);
   first import ≤ 0.15 CPU-s + 0.25 ms per message id + 8 ms per MB of
   transcripts, one request per 400 ids (10,000 ids in 527 MB: 5 s, 25
-  requests; 100,000 ids: 21 s of CPU in 103 s, bound by the server); peak
-  RSS ≤ 30 MB + 4 KB per id (64 MB at 10,000 ids, 314 MB at 100,000).
-  Known over budget: a single transcript costs ~3× its size in RSS (211
-  MB: 625 MB; follow-ups #343 and #344).
+  requests; 100,000 ids: 25 s of CPU in 91 s, bound by the server); peak
+  RSS ≤ 30 MB + 2 KB per id, whatever the size of a transcript (46 MB at
+  10,000 ids, 108 MB at 100,000; one 211 MB transcript: 39 MB). Files are
+  read line by line and only the best entry per message id is kept,
+  marshalled, until the last batch (issue #343). Follow-up: a worker per
+  unchanged status line refresh (#344).
   After a failed upload the worker stops before it reads the transcripts
   (issue #341): `claude-code-retry.json`, per target like the offsets, holds
   `{failures, at, delay, offsets}`. The delay is 30 s, doubled per

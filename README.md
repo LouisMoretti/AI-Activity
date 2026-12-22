@@ -286,7 +286,8 @@ exit:
   per server and device key, and only moves forward past what the server
   accepted (saved after each batch of 400 messages), so nothing is lost
   while the server is down: the next run sends the backlog, and one cut
-  short resumes after its last accepted batch. A new server or key starts from nothing,
+  short resumes after its last accepted batch. Transcripts are read line
+  by line, so a long session does not take its size in memory. A new server or key starts from nothing,
   so its first run sends the whole history. Delete that file to send
   everything again (safe: the server stores each message id once).
 - After a refused or failed upload, the hooks leave that server alone for
