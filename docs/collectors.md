@@ -122,6 +122,16 @@
   of CPU). The query has no index to use (`message.time_updated` has none
   and the database is never altered): every run reads the whole `message`
   table, so its cost grows with the history (budgets below).
+  A failed post is therefore followed by a back-off (issue #331), noted next
+  to the target's offsets as `"retry": {failures, failed_at, retry_at}`:
+  30 s doubling to 15 minutes, or a longer `Retry-After` of at most a day.
+  Runs check it with the lock held, before they open the database, and stop
+  with a stderr line and exit 1 (like Antigravity's deferred uploads, for
+  runs by hand too: deleting `opencode.json` is the way to force one). The
+  first accepted batch removes it. It is ignored when it cannot be right: a
+  failure in the future (the clock moved back), a wait of over a day, or
+  values of another type. Only failed posts count, not an unreadable
+  database. Nothing wakes up when it ends: the next trigger sends the backlog.
   The plugin (`collectors/opencode-plugin.js` →
   `~/.config/opencode/plugins/ai-activity.js`) runs it detached (with
   `python` on Windows, `python3` elsewhere) at OpenCode start and on every
@@ -140,8 +150,9 @@
   1,000 messages in the database; one with something to send under 220 ms +
   2.5 ms per 1,000; a first import under 200 ms + 80 µs per message, with a
   peak RSS under 40 MB + 1.5 KB per message and about 320 bytes sent per
-  message; a failed run costs about what its read costs and saves nothing,
-  and waiting runs use no CPU. Only the `message` table is read (the `part`
+  message; a failed run costs about what its read costs and saves only its
+  back-off, a run during the back-off under 120 ms whatever the history, and
+  waiting runs use no CPU. Only the `message` table is read (the `part`
   table, however large, does not matter).
 - The Cursor collector (`collectors/cursor.py`, copied to
   `~/.cursor/hooks/ai-activity-cursor.py`, run by the `afterAgentResponse`

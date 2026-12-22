@@ -877,6 +877,14 @@ What it does:
   nothing new sends nothing. Delete that file to send everything again (safe:
   the server stores each message once). The script is idempotent: it can
   also run by hand or from cron.
+- After a failed upload it backs off: 30 seconds, doubling with each failure
+  in a row up to 15 minutes, or the server's `Retry-After` when that is
+  longer (at most a day). Until then a run stops before it reads the
+  database, so an outage does not cost a full read per turn. A run by hand
+  or from cron stops too, but says so on stderr and exits 1. The backlog goes
+  out with the first session that goes idle (or OpenCode start) after the
+  back-off. It is kept per server and key in `opencode.json`: an accepted
+  batch clears it, and so does deleting the file (which resends everything).
 
 ## How the collector scripts work
 
@@ -964,7 +972,7 @@ Each tool has one Python script in `collectors/`. They share the same design:
 | `claude-code.py` | `~/.claude/ai-activity-claude-code.py` (Windows status wrapper: `.ps1` next to it) | the `UserPromptSubmit`, `PostToolUse`, `Stop`, `StopFailure` and `SessionEnd` hooks (tokens); the statusLine, every refresh (quotas, context) | `~/.claude/projects/**/*.jsonl` (sessions and subagents) | `offsets.json` (byte offset per transcript), `status.json` (posted/pending status and recent contexts per target) | `lock`, `waiter.lock`, `status-state.lock`, `status-<target>.lock` |
 | `codex.py` | `~/.codex/ai-activity-codex.py` | the `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd` hooks; by hand or cron | `~/.codex/sessions`, `~/.codex/archived_sessions` (`CODEX_HOME`) | `codex.json` (byte offset and parser state per rollout) | `codex.lock`, `codex-waiter.lock` |
 | `cursor.py` | `~/.cursor/hooks/ai-activity-cursor.py` (Windows: `ai-activity-cursor.ps1` next to it) | `afterAgentResponse` user hook; by hand or cron | stdin metrics, then `cursor.db` | `cursor.db` (metrics and one revision checkpoint per target; `--replay` resets the current target) | SQLite transactions, `cursor-db-init.lock`, `cursor.lock`, `cursor-waiter.lock` |
-| `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and on `session.idle`; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database, and the messages accepted in that millisecond) | `opencode.lock` |
+| `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and on `session.idle`; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database, and the messages accepted in that millisecond; the back-off after a failed upload) | `opencode.lock` |
 | `antigravity.py` | `~/.gemini/ai-activity-antigravity.py` (`GEMINI_CLI_HOME`) | the `PostInvocation` and `Stop` hooks; by hand or cron | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/*.db` (`GEMINI_CLI_HOME`); quotas from `agy`, opt-in | `antigravity.json` (per database checkpoints), `antigravity-quota.json` (quota probe throttle) | `antigravity.lock`, `antigravity-waiter.lock`, `antigravity-quota.lock` |
 
 How each one is started:
@@ -992,7 +1000,9 @@ How each one is started:
   resends retained history.
 - `opencode.py`: without arguments, collects in the foreground (also by
   hand or cron); the plugin starts it detached and coalesces triggers into
-  one active run at a time plus one follow-up run.
+  one active run at a time plus one follow-up run. During the back-off after
+  a failed upload it exits 1 without reading the database, and says when it
+  will try again.
 - `antigravity.py`: without arguments, collects in the foreground (by hand,
   cron or a scheduled task) and writes diagnostics to stderr (skipped rows
   or databases, quota availability). With `AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1`

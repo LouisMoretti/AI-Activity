@@ -21,6 +21,12 @@ Messages already accepted in that last millisecond are remembered too (id and
 a fingerprint of what was sent), so a run with nothing new sends nothing and
 does not even load the HTTP client. Delete that file to send everything again
 (the server stores each message once).
+
+After a failed upload, runs back off: for 30 seconds, doubling with each
+failure in a row up to 15 minutes (or for the server's Retry-After, when
+longer), they stop before reading the database, with a line on stderr and exit
+code 1. The back-off is kept next to the offsets, so it is per server and key,
+the first accepted batch clears it and deleting the file does too.
 """
 import _thread
 import contextlib
@@ -42,7 +48,7 @@ else:
 
 # Bump on every change to this file or to opencode-plugin.js, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 3
+VERSION = 4
 COLLECTOR = {"name": "opencode", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
@@ -55,6 +61,10 @@ CACHE = os.path.join(HOME, ".cache", "ai-activity")
 BATCH = 400
 SENT = "sent "  # offsets key prefix: the messages accepted in the offset's own millisecond
 SENT_KEPT = 1000  # more than that in one millisecond: none kept, they are sent again
+RETRY = "retry"  # offsets key: the back-off after failed uploads (see back_off)
+RETRY_MIN = 30  # seconds after a first failure, doubled by each one in a row
+RETRY_MAX = 900
+RETRY_AFTER_MAX = 86400  # a longer Retry-After from the server counts as this
 
 # Numeric fields only: the message's text lives in other tables, never read.
 QUERY = """
@@ -238,6 +248,46 @@ def for_target(saved):
     return {"targets": dict(list(targets.items())[-KEPT_TARGETS:])}, offsets
 
 
+def retry_after(error):
+    """The seconds an HTTP refusal asks to wait (Retry-After: seconds or a
+    date), at most RETRY_AFTER_MAX; 0 without a valid one."""
+    headers = getattr(error, "headers", None)
+    value = str(headers.get("Retry-After", "") if headers else "").strip()
+    try:
+        if value.isdigit():
+            delay = float(value)
+        else:
+            import email.utils
+            delay = email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0
+    return max(0, min(RETRY_AFTER_MAX, delay))
+
+
+def back_off(state, error):
+    """Note a failed upload in this target's state: until when runs stop
+    before reading the database."""
+    retry = state.get(RETRY)
+    failures = retry.get("failures") if isinstance(retry, dict) else 0
+    failures = min(failures, 10) if type(failures) is int and failures > 0 else 0
+    now = time.time()
+    delay = max(min(RETRY_MAX, RETRY_MIN * 2 ** failures), retry_after(error))
+    state[RETRY] = {"failures": failures + 1, "failed_at": now, "retry_at": now + delay}
+
+
+def deferred(state):
+    """Seconds left of this target's back-off, 0 if none. One that cannot be
+    right is ignored: a failure in the future (the clock moved back), or a wait
+    longer than any this collector sets."""
+    retry = state.get(RETRY)
+    if not isinstance(retry, dict):
+        return 0
+    failed, until, now = retry.get("failed_at"), retry.get("retry_at"), time.time()
+    if type(failed) not in (int, float) or type(until) not in (int, float):
+        return 0
+    return until - now if failed <= now < until <= now + RETRY_AFTER_MAX else 0
+
+
 def timeout(signum, frame):
     raise TimeoutError("time limit reached; resumes next run")
 
@@ -323,6 +373,11 @@ def main():
         except (OSError, ValueError):
             stored = {}
         stored, state = for_target(stored)  # state: this target's offsets, inside stored
+        # Before the read, the costly part of a run. Checked with the lock held:
+        # a run that waited for one that failed stops here too.
+        wait = deferred(state)
+        if wait:
+            raise RuntimeError("the last upload failed; next try in %d s (nothing is lost)" % (wait + 1))
         # time_updated (ms) of the last message accepted, per database. The next
         # run starts at that same millisecond: a message updated then is sent
         # again rather than missed (the server stores it once). A message still
@@ -337,7 +392,13 @@ def main():
                 if not (updated == since and done.get(entry["message_id"]) == fingerprint(entry))]
         for i in range(0, len(rows), BATCH):
             chunk = rows[i:i + BATCH]
-            post({"messages": [e for _, e in chunk]})
+            try:
+                post({"messages": [e for _, e in chunk]})
+            except Exception as error:
+                back_off(state, error)
+                save(path, stored)
+                raise
+            state.pop(RETRY, None)
             if chunk[-1][0] != since:
                 since, done = chunk[-1][0], {}
             done.update((e["message_id"], fingerprint(e)) for u, e in chunk if u == since)

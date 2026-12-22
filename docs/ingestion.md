@@ -199,6 +199,9 @@ Same batch shape (`messages`, `rate_limits`, `context`, `occurred_at`,
   no 5-hour or weekly window. `cost` is never read. Billing mode per
   session (BYOK vs OpenCode's own) is not recorded yet: it cannot be told
   from the database (a zero cost is free, subscription or unknown price).
+- After a refused or failed post the collector backs off before its next
+  read: 30 seconds doubling to 15 minutes, or `Retry-After` (seconds or a
+  date, at most a day) when longer. An accepted batch clears it.
 
 ### Antigravity sources → payload mapping (`POST /api/ingest/antigravity`)
 

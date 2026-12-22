@@ -658,6 +658,12 @@ for name, sql, params in (("message query (since = last)", c.QUERY, (1,)), ("ses
 }
 
 const stateOf = (home: string) => path.join(home, ".cache", "ai-activity", "opencode.json");
+/** As if the back-off left by a failed run had passed. */
+function endBackOff(home: string) {
+  const all = JSON.parse(fs.readFileSync(stateOf(home), "utf8"));
+  for (const target of Object.values(all.targets as Record<string, { retry?: unknown }>)) delete target.retry;
+  fs.writeFileSync(stateOf(home), JSON.stringify(all));
+}
 const profileFor = (size: number): Profile =>
   // Parts follow the measured shape (about 4 parts of 3.3 KB per message); the largest history keeps them small to bound the disk use.
   size >= 100_000 ? { messages: size, partsPerMessage: 1, partBytes: 1500 } : { messages: size, partsPerMessage: 4, partBytes: 3300 };
@@ -829,7 +835,7 @@ async function chainsScenario(sink: Sink) {
 async function failuresScenario(sink: Sink) {
   console.log("## Server slow, refusing, unreachable or hung\n");
   console.log(`10,000 messages of backlog (no state file), ${RUNS} runs each (one for the hung server: the collector's per-request timeout is 60 s). ` +
-    `A failed run saves nothing, so every later trigger repeats the work.\n`);
+    `"next trigger" is a second run right after, with the state the first one left (since version 4 a failed run leaves a back-off: the next one stops before its read).\n`);
   const dir = tempDir("fail");
   const d = buildDb(path.join(dir, "opencode.db"), profileFor(10_000));
   const dead = await closedUrl();
@@ -841,6 +847,8 @@ async function failuresScenario(sink: Sink) {
     sink.mode = mode;
     const runs = await repeat(n, (i) => runCollector({ home: path.join(dir, `${label}-${i}`), db: d.file, url, sink }));
     await rowsOf(label, runs, rows, true);
+    const next = await repeat(n, (i) => runCollector({ home: path.join(dir, `${label}-${i}`), db: d.file, url, sink }));
+    await rowsOf(`${label}, next trigger`, next, rows, true);
     return runs;
   };
   const refused = await run("unreachable (connection refused)", dead, RUNS, { kind: "ok" })();
@@ -864,10 +872,11 @@ async function failuresScenario(sink: Sink) {
   const stored = JSON.parse(fs.readFileSync(stateOf(home), "utf8")).targets;
   const saved = Object.values(stored as Record<string, Record<string, number>>)[0][d.file];
   sink.failAfter = Infinity;
+  endBackOff(home);
   const resumed = await runCollector({ home, db: d.file, url: sink.url, sink });
   const sentTwice = [...sink.messages.values()].filter((m) => m.count > 1).length;
   console.log(`Partial failure: the server accepted 5 batches then answered 500 (exit ${partial.code}, ${partial.requests} requests, state saved at message ${saved ? Math.round((saved - T0) / 20_000) : "none"}); ` +
-    `the next run sent ${resumed.requests} request(s) and finished (${mismatches(d.expected, sink)} messages differ from the database, ${sentTwice} sent twice).\n`);
+    `the next run, its back-off over, sent ${resumed.requests} request(s) and finished (${mismatches(d.expected, sink)} messages differ from the database, ${sentTwice} sent twice).\n`);
   fs.rmSync(dir, { recursive: true, force: true });
 }
 
@@ -911,7 +920,10 @@ async function pileupScenario(sink: Sink) {
   sink.mode = { kind: "ok" };
   sink.dropConnections();
   const done = await Promise.all(runs);
-  console.log(`Once the server answers again all ${K} finish (exit codes ${[...new Set(done.map((r) => r.code))]}), ${sink.requests} requests in total, ` +
+  // The run whose request was cut leaves a back-off, which stops the ones that waited for it.
+  if (fs.existsSync(stateOf(home))) endBackOff(home);
+  await runCollector({ home, db: d.file, url: sink.url, sink });
+  console.log(`Once the hung connection is cut all ${K} finish (exit codes ${[...new Set(done.map((r) => r.code))]}); after one more run, any back-off over, ${sink.requests} requests in total, ` +
     `${mismatches(d.expected, sink)} messages differ from the database.\n`);
 
   // The plugin in front of the real collector: one run at a time per OpenCode process.
