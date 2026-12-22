@@ -1,5 +1,5 @@
 {
-  "version": "2026-10-04",
+  "version": "2026-12-22",
   "currency": "USD",
   "aliases": [
     {
@@ -24,6 +24,18 @@
     },
     {
       "provider": "anthropic",
+      "models": ["claude-fable-5-2", "claude-mythos-5-2"],
+      "standard": {
+        "rates": {"input": 8, "output": 40, "cacheRead": 0.2, "cacheWrite": 10, "cacheWrite1h": 16}
+      },
+      "fast": {
+        "rates": {"input": 16, "output": 80, "cacheRead": 0.4, "cacheWrite": 20, "cacheWrite1h": 32}
+      },
+      "usMultiplier": 1.1,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    {
+      "provider": "anthropic",
       "models": ["claude-fable-5-1", "claude-mythos-5-1"],
       "standard": {
         "rates": {"input": 10, "output": 50, "cacheRead": 0.25, "cacheWrite": 12.5, "cacheWrite1h": 20}
@@ -36,6 +48,18 @@
       "models": ["claude-fable-5", "claude-mythos-5"],
       "standard": {
         "rates": {"input": 10, "output": 50, "cacheRead": 1, "cacheWrite": 12.5, "cacheWrite1h": 20}
+      },
+      "usMultiplier": 1.1,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    {
+      "provider": "anthropic",
+      "models": ["claude-opus-5-6"],
+      "standard": {
+        "rates": {"input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5, "cacheWrite1h": 8}
+      },
+      "fast": {
+        "rates": {"input": 8, "output": 40, "cacheRead": 0.4, "cacheWrite": 10, "cacheWrite1h": 16}
       },
       "usMultiplier": 1.1,
       "source": "https://platform.claude.com/docs/en/about-claude/pricing"
@@ -91,7 +115,35 @@
     },
     {
       "provider": "anthropic",
-      "models": ["claude-sonnet-5-5", "claude-sonnet-5"],
+      "models": ["claude-sonnet-5-6"],
+      "standard": {
+        "rates": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5, "cacheWrite1h": 4}
+      },
+      "usMultiplier": 1.1,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    {
+      "provider": "anthropic",
+      "models": ["claude-sonnet-5-5"],
+      "from": "2026-10-07",
+      "standard": {
+        "rates": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5, "cacheWrite1h": 4}
+      },
+      "usMultiplier": 1.1,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    {
+      "provider": "anthropic",
+      "models": ["claude-sonnet-5-5"],
+      "standard": {
+        "rates": {"input": 2, "output": 10, "cacheRead": 0.2, "cacheWrite": 2.5, "cacheWrite1h": 4}
+      },
+      "usMultiplier": 1.1,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    {
+      "provider": "anthropic",
+      "models": ["claude-sonnet-5"],
       "standard": {
         "rates": {"input": 2, "output": 10, "cacheRead": 0.2, "cacheWrite": 2.5, "cacheWrite1h": 4}
       },
@@ -115,6 +167,17 @@
         "long": [{"input": 6, "output": 22.5, "cacheRead": 0.6, "cacheWrite": 7.5, "cacheWrite1h": 12}]
       },
       "longContextAbove": [200000],
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing"
+    },
+    {
+      "provider": "anthropic",
+      "models": ["claude-haiku-5-5"],
+      "longContextAbove": [100000],
+      "standard": {
+        "rates": {"input": 0.1, "output": 0.5, "cacheRead": 0.01, "cacheWrite": 0.125, "cacheWrite1h": 0.2},
+        "long": [{"input": 0.5, "output": 2.5, "cacheRead": 0.05, "cacheWrite": 0.625, "cacheWrite1h": 1}]
+      },
+      "usMultiplier": 1.1,
       "source": "https://platform.claude.com/docs/en/about-claude/pricing"
     },
     {
@@ -143,6 +206,57 @@
     },
     {
       "provider": "openai",
+      "models": ["gpt-6.3-astra"],
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 8, "output": 40, "cacheRead": 0.4, "cacheWrite": 10},
+        "long": [{"input": 16, "output": 60, "cacheRead": 0.8, "cacheWrite": 20}]
+      },
+      "fast": {
+        "rates": {"input": 16, "output": 80, "cacheRead": 0.8, "cacheWrite": 20},
+        "long": [{"input": 32, "output": 120, "cacheRead": 1.6, "cacheWrite": 40}]
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.3-astra"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-6.2-astra"],
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 8, "output": 40, "cacheRead": 0.4, "cacheWrite": 10},
+        "long": [{"input": 16, "output": 60, "cacheRead": 0.8, "cacheWrite": 20}]
+      },
+      "fast": {
+        "rates": {"input": 16, "output": 80, "cacheRead": 0.8, "cacheWrite": 20},
+        "long": [{"input": 32, "output": 120, "cacheRead": 1.6, "cacheWrite": 40}]
+      },
+      "ultrafast": {
+        "rates": {"input": 24, "output": 120, "cacheRead": 1.2, "cacheWrite": 30},
+        "long": [{"input": 48, "output": 180, "cacheRead": 2.4, "cacheWrite": 60}]
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-6.2-astra"],
+      "from": "2027-03-01",
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 8, "output": 40, "cacheRead": 0.4, "cacheWrite": 10},
+        "long": [{"input": 16, "output": 60, "cacheRead": 0.8, "cacheWrite": 20}]
+      },
+      "fast": {
+        "rates": {"input": 16, "output": 80, "cacheRead": 0.8, "cacheWrite": 20},
+        "long": [{"input": 32, "output": 120, "cacheRead": 1.6, "cacheWrite": 40}]
+      },
+      "ultrafast": {
+        "rates": {"input": 48, "output": 240, "cacheRead": 2.4, "cacheWrite": 60},
+        "long": [{"input": 96, "output": 360, "cacheRead": 4.8, "cacheWrite": 120}]
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-astra"
+    },
+    {
+      "provider": "openai",
       "models": ["gpt-6-astra"],
       "longContextAbove": [272000],
       "standard": {
@@ -162,6 +276,43 @@
         "rates": {"input": 60, "output": 300, "cacheRead": 6, "cacheWrite": 75},
         "long": [{"input": 120, "output": 450, "cacheRead": 12, "cacheWrite": 150}]
       }
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-6.2-sol"],
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5},
+        "long": [{"input": 4, "output": 15, "cacheRead": 0.2, "cacheWrite": 5}]
+      },
+      "fast": {
+        "rates": {"input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5},
+        "long": [{"input": 8, "output": 30, "cacheRead": 0.4, "cacheWrite": 10}]
+      },
+      "ultrafast": {
+        "rates": {"input": 6, "output": 30, "cacheRead": 0.3, "cacheWrite": 7.5},
+        "long": [{"input": 12, "output": 45, "cacheRead": 0.6, "cacheWrite": 15}]
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-6.2-sol"],
+      "from": "2027-03-01",
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5},
+        "long": [{"input": 4, "output": 15, "cacheRead": 0.2, "cacheWrite": 5}]
+      },
+      "fast": {
+        "rates": {"input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 5},
+        "long": [{"input": 8, "output": 30, "cacheRead": 0.4, "cacheWrite": 10}]
+      },
+      "ultrafast": {
+        "rates": {"input": 12, "output": 60, "cacheRead": 0.6, "cacheWrite": 15},
+        "long": [{"input": 24, "output": 90, "cacheRead": 1.2, "cacheWrite": 30}]
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.2-sol"
     },
     {
       "provider": "openai",
@@ -201,6 +352,24 @@
     },
     {
       "provider": "openai",
+      "models": ["gpt-6.1-terra"],
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 1, "output": 5, "cacheRead": 0.05, "cacheWrite": 1.25},
+        "long": [{"input": 2, "output": 7.5, "cacheRead": 0.1, "cacheWrite": 2.5}]
+      },
+      "fast": {
+        "rates": {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5},
+        "long": [{"input": 4, "output": 15, "cacheRead": 0.2, "cacheWrite": 5}]
+      },
+      "flex": {
+        "rates": {"input": 0.5, "output": 2.5, "cacheRead": 0.025, "cacheWrite": 0.625},
+        "long": [{"input": 1, "output": 3.75, "cacheRead": 0.05, "cacheWrite": 1.25}]
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-terra"
+    },
+    {
+      "provider": "openai",
       "models": ["gpt-6-luna"],
       "longContextAbove": [272000],
       "standard": {
@@ -216,6 +385,45 @@
         "long": [{"input": 0.1, "output": 0.375, "cacheRead": 0.01, "cacheWrite": 0.125}]
       },
       "source": "https://developers.openai.com/api/docs/models/gpt-6-luna"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-6-cyber"],
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 20, "output": 100, "cacheRead": 2, "cacheWrite": 25},
+        "long": [{"input": 40, "output": 150, "cacheRead": 4, "cacheWrite": 50}]
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-6-cyber"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-5.6-cyber"],
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 12.5, "output": 75, "cacheRead": 1.25, "cacheWrite": 15.625},
+        "long": [null]
+      },
+      "source": "https://developers.openai.com/api/docs/pricing"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-5.6-sol", "gpt-5.6"],
+      "from": "2026-12-01",
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 5, "output": 30, "cacheRead": 0.5, "cacheWrite": 6.25},
+        "long": [{"input": 10, "output": 45, "cacheRead": 1, "cacheWrite": 12.5}]
+      },
+      "fast": {
+        "rates": {"input": 10, "output": 60, "cacheRead": 1, "cacheWrite": 12.5},
+        "long": [{"input": 20, "output": 90, "cacheRead": 2, "cacheWrite": 25}]
+      },
+      "flex": {
+        "rates": {"input": 2.5, "output": 15, "cacheRead": 0.25, "cacheWrite": 3.125},
+        "long": [{"input": 5, "output": 22.5, "cacheRead": 0.5, "cacheWrite": 6.25}]
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol"
     },
     {
       "provider": "openai",
@@ -276,6 +484,20 @@
     },
     {
       "provider": "openai",
+      "models": ["gpt-5.5-pro"],
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 30, "output": 180, "cacheWrite": 30},
+        "long": [{"input": 60, "output": 270, "cacheWrite": 60}]
+      },
+      "flex": {
+        "rates": {"input": 15, "output": 90, "cacheWrite": 15},
+        "long": [null]
+      },
+      "source": "https://developers.openai.com/api/docs/pricing"
+    },
+    {
+      "provider": "openai",
       "models": ["gpt-5.5"],
       "longContextAbove": [272000],
       "standard": {
@@ -291,6 +513,20 @@
         "long": [{"input": 5, "output": 22.5, "cacheRead": 0.5, "cacheWrite": 5}]
       },
       "source": "https://developers.openai.com/api/docs/models/gpt-5.5"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-5.4-pro"],
+      "longContextAbove": [272000],
+      "standard": {
+        "rates": {"input": 30, "output": 180, "cacheWrite": 30},
+        "long": [{"input": 60, "output": 270, "cacheWrite": 60}]
+      },
+      "flex": {
+        "rates": {"input": 15, "output": 90, "cacheWrite": 15},
+        "long": [{"input": 30, "output": 135, "cacheWrite": 30}]
+      },
+      "source": "https://developers.openai.com/api/docs/pricing"
     },
     {
       "provider": "openai",
@@ -348,6 +584,30 @@
     },
     {
       "provider": "openai",
+      "models": ["gpt-5.3-chat-latest"],
+      "standard": {
+        "rates": {"input": 1.75, "output": 14, "cacheRead": 0.175, "cacheWrite": 1.75}
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-5.3-chat-latest"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-5.2-pro"],
+      "standard": {
+        "rates": {"input": 21, "output": 168, "cacheWrite": 21}
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-5.2-pro"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-5.2-chat-latest"],
+      "standard": {
+        "rates": {"input": 1.75, "output": 14, "cacheRead": 0.175, "cacheWrite": 1.75}
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-5.2-chat-latest"
+    },
+    {
+      "provider": "openai",
       "models": ["gpt-5.2"],
       "standard": {
         "rates": {"input": 1.75, "output": 14, "cacheRead": 0.175, "cacheWrite": 1.75}
@@ -367,6 +627,30 @@
         "rates": {"input": 1.75, "output": 14, "cacheRead": 0.175, "cacheWrite": 1.75}
       },
       "source": "https://developers.openai.com/api/docs/models/gpt-5.2-codex"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-5.1-chat-latest"],
+      "standard": {
+        "rates": {"input": 1.25, "output": 10, "cacheRead": 0.125, "cacheWrite": 1.25}
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-5.1-chat-latest"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-5-chat-latest"],
+      "standard": {
+        "rates": {"input": 1.25, "output": 10, "cacheRead": 0.125, "cacheWrite": 1.25}
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-5-chat-latest"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-5-pro"],
+      "standard": {
+        "rates": {"input": 15, "output": 120, "cacheWrite": 15}
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-5-pro"
     },
     {
       "provider": "openai",
@@ -433,6 +717,22 @@
     },
     {
       "provider": "openai",
+      "models": ["o3-pro"],
+      "standard": {
+        "rates": {"input": 20, "output": 80, "cacheWrite": 20}
+      },
+      "source": "https://developers.openai.com/api/docs/models/o3-pro"
+    },
+    {
+      "provider": "openai",
+      "models": ["o3-mini"],
+      "standard": {
+        "rates": {"input": 1.1, "output": 4.4, "cacheRead": 0.55, "cacheWrite": 1.1}
+      },
+      "source": "https://developers.openai.com/api/docs/models/o3-mini"
+    },
+    {
+      "provider": "openai",
       "models": ["o3"],
       "standard": {
         "rates": {"input": 2, "output": 8, "cacheRead": 0.5, "cacheWrite": 2}
@@ -458,6 +758,25 @@
         "rates": {"input": 0.55, "output": 2.2, "cacheRead": 0.1375, "cacheWrite": 0.55}
       },
       "source": "https://developers.openai.com/api/docs/pricing"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-4.1-mini"],
+      "standard": {
+        "rates": {"input": 0.4, "output": 1.6, "cacheRead": 0.1, "cacheWrite": 0.4}
+      },
+      "fast": {
+        "rates": {"input": 0.7, "output": 2.8, "cacheRead": 0.175, "cacheWrite": 0.7}
+      },
+      "source": "https://developers.openai.com/api/docs/pricing"
+    },
+    {
+      "provider": "openai",
+      "models": ["gpt-4.1-nano"],
+      "standard": {
+        "rates": {"input": 0.1, "output": 0.4, "cacheRead": 0.025, "cacheWrite": 0.1}
+      },
+      "source": "https://developers.openai.com/api/docs/models/gpt-4.1-nano"
     },
     {
       "provider": "openai",

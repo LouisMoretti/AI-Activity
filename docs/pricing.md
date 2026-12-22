@@ -14,6 +14,12 @@
   server does not start on a bad edit). Never add a rate without an
   official source, and never price a model "like" a similar one: alias
   only to the same model sold elsewhere.
+- When a published rate changes, add an entry with its `from` day and keep
+  the old one, so earlier usage keeps its rate (Sonnet 5.5 cache reads from
+  2026-10-07, GPT-5.6 Sol after its promotion from 2026-12-01). An announced
+  change is entered ahead (GPT-6.2 Ultrafast from 2027-03-01); editing such a
+  model means editing both entries. The weekly drift check compares only the
+  entry in effect that day.
 - Lookup (`explainPrice`): a stored model resolves to provider and id
   (aliases first; `provider/model` as stored, else the tool's: Claude Code
   → anthropic, Codex → openai, Cursor and Antigravity by the id's prefix),
