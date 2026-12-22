@@ -575,6 +575,8 @@ async function serverScenarios(ds: Dataset) {
       passes.push(sample(await meter(HOOK, env, { stdin: HOOK_JSON }), proxy.hits.slice(from)));
       const stored = (await events()).events;
       await proxy.set({ kind: "forward" });
+      // As if the wait after the refusal were over (collector 6 and later).
+      fs.rmSync(path.join(cache(big.home), "claude-code-retry.json"), { force: true });
       from = proxy.hits.length;
       passes.push(sample(await meter(HOOK, env, { stdin: HOOK_JSON }), proxy.hits.slice(from)));
       const stats = await events();

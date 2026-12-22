@@ -34,8 +34,17 @@
   requests; 100,000 ids: 21 s of CPU in 103 s, bound by the server); peak
   RSS ≤ 30 MB + 4 KB per id (64 MB at 10,000 ids, 314 MB at 100,000).
   Known over budget: a single transcript costs ~3× its size in RSS (211
-  MB: 625 MB) and a refusing server makes every hook re-read the whole
-  history (follow-ups #341 to #344).
+  MB: 625 MB; follow-ups #342 to #344).
+  After a failed upload the worker stops before it reads the transcripts
+  (issue #341): `claude-code-retry.json`, per target like the offsets, holds
+  `{failures, at, delay, offsets}`. The delay is 30 s, doubled per
+  consecutive failure up to 15 min, or a longer `Retry-After` (at most a
+  day). `deferred()` ignores an entry that is malformed, dated in the
+  future (a clock moved back) or whose `offsets.json` existed then and is
+  gone (a replay). A held back `--worker` run by hand exits 1 with a
+  message, like Antigravity's. Only the token run's uploads (batches,
+  contexts, queued statuses) wait and count: the status line's worker
+  reads no transcript and keeps retrying at each refresh.
 - Every collector keeps its progress (`offsets.json`, `codex.json`,
   `opencode.json`, `antigravity.json`; Cursor uses `cursor.db`) per target:
   JSON `{"targets": {"<fp>": {…}}}`, or Cursor's `targets` table.

@@ -17,7 +17,11 @@ the upload (Linux, macOS, Windows):
 --worker alone collects the tokens in the foreground (errors on stderr).
 
 How far each file was sent is kept in ~/.cache/ai-activity/offsets.json, per
-server and device key (a new one gets the whole history). The offsets of a
+server and device key (a new one gets the whole history). After a refused or
+failed upload, a token run stops before it reads the transcripts, for 30
+seconds, twice as long after each further failure up to 15 minutes, or for
+the server's Retry-After when that is longer (claude-code-retry.json, there
+too; a run by hand says so on stderr). The offsets of a
 run are saved once, after the server accepted every batch of that run, never
 per batch or per file: nothing is lost while the server is down or refuses,
 but a run cut short (a refusal, the 15-minute limit, a crash) sends its whole
@@ -85,7 +89,7 @@ else:
 
 # Bump on every change to this file, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 5
+VERSION = 6
 COLLECTOR = {"name": "claude-code", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
@@ -100,6 +104,8 @@ PRICING = ("speed", "service_tier", "inference_geo")
 # Bump when messages carry new fields: each target's history is sent once
 # more, so the server fills them in on the messages it already has.
 FIELDS = 2
+RETRY_FIRST, RETRY_MAX = 30, 900  # seconds without uploads after a failure: doubled each time
+RETRY_AFTER_MAX = 86400  # the longest Retry-After followed
 
 
 def objects(line):
@@ -352,8 +358,86 @@ def collect():
             unlock(waiter)
 
 
+def load_retries():
+    """What each target's back-off is ({} when missing or broken), this one's last."""
+    try:
+        with open(os.path.join(CACHE, "claude-code-retry.json"), encoding="utf-8", errors="replace") as f:
+            targets = first_dict(f.read()).get("targets")
+    except (OSError, RecursionError):
+        targets = None
+    targets = {k: v for k, v in targets.items() if isinstance(v, dict)} if isinstance(targets, dict) else {}
+    fp = target()
+    targets[fp] = targets.pop(fp, {})
+    return targets, targets[fp]
+
+
+def save_retries(targets):
+    path = os.path.join(CACHE, "claude-code-retry.json")
+    with contextlib.suppress(OSError):  # the upload's own error matters more
+        with open(path + ".tmp", "w") as out:
+            json.dump({"targets": dict(list(targets.items())[-KEPT_TARGETS:])}, out)
+        os.replace(path + ".tmp", path)
+
+
+def deferred():
+    """Seconds left before this target may be tried again, or 0.
+
+    A broken entry, or one from a clock that has since moved back, holds
+    nothing back. Neither does one whose offsets were deleted since: the
+    user asked for everything to be sent again."""
+    retry = load_retries()[1]
+    at, delay = retry.get("at"), retry.get("delay")
+    if type(at) not in (int, float) or type(delay) not in (int, float) or not 0 < delay <= RETRY_AFTER_MAX:
+        return 0
+    if retry.get("offsets") and not os.path.exists(os.path.join(CACHE, "offsets.json")):
+        return 0
+    elapsed = time.time() - at
+    return delay - elapsed if 0 <= elapsed < delay else 0
+
+
+def retry_after(error):
+    """The Retry-After of a refusal in seconds (a number or an HTTP date), or 0."""
+    value = str((getattr(error, "headers", None) or {}).get("Retry-After") or "").strip()
+    try:
+        if value.isdigit():
+            delay = float(value)
+        else:
+            import email.utils
+            delay = email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(0, min(RETRY_AFTER_MAX, delay))
+
+
+def attempt(upload, *args):
+    """One upload of a token run: a failure holds the next runs back, a success clears that.
+
+    Only called with the run lock held. The status line's own uploads are
+    apart: they read no transcript, and neither wait nor count here."""
+    try:
+        upload(*args)
+    except Exception as error:
+        targets, retry = load_retries()
+        failures = retry.get("failures")
+        failures = min(failures, 10) if type(failures) is int and failures > 0 else 0
+        retry.clear()
+        retry.update(failures=failures + 1, at=time.time(),
+                     delay=max(min(RETRY_MAX, RETRY_FIRST * 2 ** failures), retry_after(error)),
+                     offsets=os.path.exists(os.path.join(CACHE, "offsets.json")))
+        save_retries(targets)
+        raise
+    targets, retry = load_retries()
+    if retry:
+        del targets[target()]
+        save_retries(targets)
+
+
 def send():
     """Posts what was added to the transcripts, then saves the offsets."""
+    wait = deferred()
+    if wait:  # a hook's worker has no stderr; a run by hand must not look like it sent anything
+        raise RuntimeError("the last upload failed: next one in %d s (delete %s to retry now)"
+                           % (wait + 1, os.path.join(CACHE, "claude-code-retry.json")))
     path = os.path.join(CACHE, "offsets.json")
     try:
         with open(path) as f:
@@ -371,7 +455,7 @@ def send():
     # One entry per message id: the last of its entries sorted by rank.
     messages = list({mid: e for mid, _, e in sorted(found, key=lambda x: x[1])}.values())
     for i in range(0, len(messages), BATCH):
-        post({"messages": messages[i:i + BATCH], "occurred_at": int(time.time())})
+        attempt(post, {"messages": messages[i:i + BATCH], "occurred_at": int(time.time())})
     # A status can arrive before this session's first usage row exists.
     # Reapply its measured context after insertion, including when the status
     # is unchanged and its ordinary upload is still in the five-minute cache.
@@ -385,14 +469,14 @@ def send():
                 contexts = dict(last.get("contexts", {}))
             for session in sessions:
                 if session in contexts:
-                    post(contexts[session])
+                    attempt(post, contexts[session])
         finally:
             unlock(held)
     offsets.update(moved)
     with open(path + ".tmp", "w") as out:
         json.dump(state, out)
     os.replace(path + ".tmp", path)
-    drain_status()
+    attempt(drain_status)
 
 
 STATUS_EVERY = 300  # an unchanged status is posted again after that long, not before
