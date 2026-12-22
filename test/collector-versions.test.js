@@ -33,7 +33,7 @@ const RECORDED = {
   cursor: { version: 3, sha256: "0891a29c256fbc25c83f42bccd66ef72d1763876906cb34181d9223faf9383e9" },
   "claude-code": { version: 5, sha256: "6b28ac8cc286e14b4f1f81bb76f80ce5a9a26ce864aa423500ba6b002ee99374" },
   codex: { version: 4, sha256: "efba1385c446ffb79b2f9407fd1971d39ce53b2d6a7f2edc6e088b5e922cd7b0" },
-  antigravity: { version: 6, sha256: "ae96759543d13daae8f3c33b539edeaa00ebd06ad9d873a5f87873d4fd5d791b" },
+  antigravity: { version: 7, sha256: "9ad18b917f87bc5067776122ac893febe7459cd7d38aeff2b5d892bef77f5c20" },
   opencode: { version: 3, sha256: "d451f962f872e87818cb8a3465e283b0331879e603b5353050e1d9203e0fd456" },
 };
 const digest = (tool) => createHash("sha256").update(FILES[tool].map(read).join("\0")).digest("hex");

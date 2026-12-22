@@ -186,7 +186,17 @@
   waiting), then waits two seconds for the metadata to land. Run without
   flags it collects in the foreground (no time limit, exit 1 on failure).
   Checkpoints are `~/.cache/ai-activity/antigravity.json` (per target and
-  conversation database, saved when a pass ends, even a failed one); the
+  conversation database, saved when a pass ends, even a failed one, and not
+  rewritten when nothing changed). A database whose `stamp` changed is read
+  again, but only rows whose content digest (`rows`: 72 bits each, base64) is
+  not recorded are parsed (issue #347). "After the last `idx`" would miss rows
+  rewritten in place. A digest is recorded once nothing outside the row can
+  make it count any more: accepted, without usage, or never readable. An
+  undated row has none, since its `steps` row may come later. A step is
+  ambiguous when two responses share it, one of which may be in a row that was
+  not parsed: the rows and `steps` containing the step id's bytes are decoded
+  to tell, so the dates are those of a full read. Digests written by another
+  `VERSION` are ignored. The
   opt-in quota probe has `antigravity-quota.json` and
   `antigravity-quota.lock` (§5).
 - One-command install: `GET /install.sh` and `GET /install.ps1` (no

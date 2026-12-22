@@ -621,12 +621,16 @@ What it does:
 - Imports supported history, then skips every database whose stamp is
   unchanged since all of it was accepted. The stamp covers the database and
   its WAL: mtime, size, ctime, inode, the database header's change counter
-  and the WAL header's salts. A changed database is read again in full (edits
-  to older rows included), but only new responses, or ones with more output
+  and the WAL header's salts. In a changed database every row is compared with
+  the digest of its content recorded when it was accepted: only new rows, rows
+  rewritten in place (wherever they are) and rows still without a date are
+  parsed again, and only new responses, or ones with more output
   tokens, are sent. Checkpoints in `~/.cache/ai-activity/antigravity.json`
-  hold, per server and device key and per conversation (hashed path), that stamp and the output tokens
+  hold, per server and device key and per conversation (hashed path), that
+  stamp, those digests and the output tokens
   accepted per response id; a batch is recorded only once accepted, and
-  deleted conversations are forgotten. A malformed checkpoint file starts
+  deleted conversations are forgotten. A new collector version reads every
+  database in full once. A malformed checkpoint file starts
   over (the server deduplicates the replay); removing it replays history
   too. Switching server or device key automatically starts a new import.
 - A busy (locked) database fails the run and is read again next time. Any
@@ -640,7 +644,9 @@ What it does:
   through redirects.
 - A generation without its own timestamp takes its step's, streamed from
   the same snapshot, only when its step/bot key belongs to one response;
-  otherwise it is skipped with a warning, never dated by import time.
+  otherwise it is skipped with a warning, never dated by import time, and
+  tried again when the database changes. A row that can never be read
+  (unsupported or damaged) is reported once.
   Metadata blobs over 1 MiB are skipped.
 - **Quotas are off by default.** With `AI_ACTIVITY_ANTIGRAVITY_QUOTAS=1` in
   the environment the hooks run in, it collects measured five-hour and weekly

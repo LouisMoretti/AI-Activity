@@ -991,7 +991,7 @@ test("writes during a read cannot certify an unchanged snapshot", async () => {
   const f = await scanFixture();
   try {
     f.add("racing", [generation("first")]);
-    const setup = `original = m.read_database\ndef racing(path):\n result = original(path)\n import sqlite3\n with sqlite3.connect(path) as db:\n  db.execute('INSERT INTO gen_metadata VALUES (2, ?)', (bytes.fromhex('${generation("second").toString("hex")}'),))\n return result\nm.read_database = racing\n`;
+    const setup = `original = m.read_database\ndef racing(*args):\n result = original(*args)\n import sqlite3\n with sqlite3.connect(args[0]) as db:\n  db.execute('INSERT INTO gen_metadata VALUES (2, ?)', (bytes.fromhex('${generation("second").toString("hex")}'),))\n return result\nm.read_database = racing\n`;
     assert.equal((await f.collect(setup)).code, 0);
     assert.equal(f.accepted.size, 1);
     assert.equal((await f.collect()).code, 0);
@@ -1131,6 +1131,78 @@ test("a changed conversation re-sends only its new or grown responses", async ()
   } finally { await f.close(); }
 });
 
+// Counts the generations parsed by a pass (stderr: "parsed N").
+const COUNT_PARSES = "import atexit, sys\ncount = [0]\nparse = m.parse\ndef counted(blob):\n count[0] += 1\n return parse(blob)\n" +
+  "m.parse = counted\natexit.register(lambda: print('parsed', count[0], file=sys.stderr))\n";
+const parsed = (r) => Number(r.err.match(/parsed (\d+)/)[1]);
+const edit = (f, name, sql, ...values) => {
+  const db = new Database(path.join(f.dir, name + ".db"));
+  try { db.prepare(sql).run(...values); } finally { db.close(); }
+};
+
+test("a changed conversation parses only its new rows and the ones rewritten in place", async () => {
+  const f = await scanFixture();
+  try {
+    const row = (i, output = 7) => generation1212(`r${i}`, { output, step: `s-${i}-`, request: `t-${i}` });
+    f.add("long", Array.from({ length: 50 }, (_, i) => row(i)), Array.from({ length: 50 }, (_, i) => steps1212(`s-${i}-`, `r${i}`)));
+    assert.equal(parsed(await f.collect(COUNT_PARSES)), 50);
+    // One appended generation, and an old one rewritten with its final counts.
+    edit(f, "long", "INSERT INTO steps VALUES (51, ?)", steps1212("new", "rnew"));
+    edit(f, "long", "INSERT INTO gen_metadata VALUES (51, ?)", generation1212("rnew", { step: "new", request: "t-new" }));
+    edit(f, "long", "UPDATE gen_metadata SET data=? WHERE idx=4", row(3, 90));
+    const second = await f.collect(COUNT_PARSES);
+    assert.equal(second.code, 0, second.err);
+    // The rewritten row's step is only looked up in rows that mention it.
+    assert.equal(parsed(second), 2);
+    assert.deepEqual(f.batches[1].map(e => e.response_id).sort(), ["r3", "rnew"]);
+    assert.equal(f.accepted.get("long:r3").usage.output_tokens, 90);
+    // Rewritten again, to another response: the row is new, its old response stays counted.
+    edit(f, "long", "UPDATE gen_metadata SET data=? WHERE idx=1", generation("other"));
+    assert.equal((await f.collect()).code, 0);
+    assert.deepEqual(f.batches[2].map(e => e.response_id), ["other"]);
+    assert.equal(f.accepted.size, 52);
+    // Damaged digests: every row is read again, nothing is sent twice.
+    const saved = f.state(), name = Object.keys(saved.files)[0];
+    for (const rows of ["not base64!", "AAAA", 5, undefined]) {
+      f.writeState({ files: { [name]: { ...saved.files[name], stamp: null, rows } } });
+      assert.equal(parsed(await f.collect(COUNT_PARSES)), 51);
+    }
+    assert.equal(f.batches.length, 3);
+  } finally { await f.close(); }
+});
+
+test("rows not settled yet are read again: undated ones, future ones, partly accepted conversations", async () => {
+  const f = await scanFixture();
+  try {
+    f.add("later", [generation("dated"), generation("undated", { when: null, step: "s", bot: "b" }),
+      generation("future", { when: Math.floor(Date.now() / 1000) + 3600 })]);
+    assert.match((await f.collect()).err, /2 metadata rows unavailable/);
+    assert.deepEqual([...f.accepted.keys()], ["later:dated"]);
+    // Neither generation row changes: a step appears, and the clock moves on.
+    edit(f, "later", "INSERT INTO steps VALUES (1, ?)", Buffer.concat([bytes(1, stamp(WHEN)), bytes(12, "s"), bytes(9, bytes(7, "b"))]));
+    assert.equal((await f.collect("real_time = time.time\ntime.time = lambda: real_time() + 7200\n")).code, 0);
+    assert.deepEqual([...f.accepted.keys()].sort(), ["later:dated", "later:future", "later:undated"]);
+    // A refused row has no digest: it is read and sent again.
+    edit(f, "later", "INSERT INTO gen_metadata VALUES (4, ?)", generation("refused"));
+    f.refuse(true); assert.equal((await f.collect()).code, 1);
+    edit(f, "later", "INSERT INTO gen_metadata VALUES (5, ?)", generation("next"));
+    f.refuse(false); assert.equal((await f.collect()).code, 0);
+    assert.deepEqual(f.batches.at(-1).map(e => e.response_id), ["refused", "next"]);
+  } finally { await f.close(); }
+});
+
+test("a new row sharing its step with a row not read again stays undated", async () => {
+  const f = await scanFixture();
+  try {
+    const shared = (id) => generation1212(id, { step: "shared", useRequestId: true });
+    f.add("shared", [shared("first")], [Buffer.concat([bytes(1, stamp(WHEN)), bytes(12, "shared")])]);
+    assert.equal((await f.collect()).code, 0);
+    edit(f, "shared", "INSERT INTO gen_metadata VALUES (2, ?)", shared("second"));
+    assert.match((await f.collect()).err, /1 metadata rows unavailable/);
+    assert.deepEqual([...f.accepted.keys()], ["shared:first"]);
+  } finally { await f.close(); }
+});
+
 test("malformed checkpoints start over instead of failing every run", async () => {
   const f = await scanFixture();
   try {
@@ -1184,7 +1256,7 @@ test("unopenable databases are skipped until they change; busy ones fail the run
       assert.match(first.err, /conversation database skipped until it changes/);
       assert.deepEqual([...f.accepted.keys()], ["ok:ok"]);
       assert.doesNotMatch((await f.collect()).err, /skipped/);
-      const busy = "import sqlite3\nm.read_database = lambda path: (_ for _ in ()).throw(sqlite3.OperationalError('database is locked'))\n";
+      const busy = "import sqlite3\nm.read_database = lambda *args: (_ for _ in ()).throw(sqlite3.OperationalError('database is locked'))\n";
       f.add("later", [generation("later")]);
       const locked = await f.collect(busy); assert.equal(locked.code, 1); assert.match(locked.err, /busy; retry on next run/);
       assert.equal((await f.collect()).code, 0); assert.ok(f.accepted.has("later:later"));

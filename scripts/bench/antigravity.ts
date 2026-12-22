@@ -31,7 +31,10 @@
 //     of databases
 //   steady state pass (nothing changed): no SQLite open, <= 8 KB read per
 //     database, <= 0.5 ms CPU per database on top of the 3.5 x start of a
-//     worker (measured 0.38 ms), state rewritten at <= 16 bytes per response
+//     worker (measured 0.38 ms), state not rewritten
+//   one changed database: <= 0.03 ms CPU per unchanged generation in it (only
+//     new and rewritten rows are parsed, issue #347); the checkpoint takes
+//     about 27 bytes per response
 //   reading databases: <= 0.6 ms CPU per generation (0.2 legacy layout, 0.35
 //     "cli" layout), <= 3 ms CPU per upload request, peak RSS <= 100 MB for a
 //     10,000-generation conversation (measured 51 MB)

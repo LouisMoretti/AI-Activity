@@ -64,6 +64,7 @@ if __name__ == "__main__" and ("--hook" in sys.argv or "--post-invocation" in sy
     hook()
     sys.exit(0)
 
+import base64
 import contextlib
 import datetime
 import errno
@@ -81,7 +82,7 @@ from email.utils import parsedate_to_datetime
 
 # Bump on every change to this file, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 6
+VERSION = 7
 COLLECTOR = {"name": "antigravity", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
@@ -161,13 +162,19 @@ def text(obj, key):
     return value if value.strip() else None
 
 
+class FutureStamp(ValueError):
+    """A date ahead of this clock: the one failure that time alone can fix."""
+
+
 def stamp(obj):
     seconds = scalar(obj, 1, 0)
     nanos = scalar(obj, 2, 0, 0)
     if seconds is None:
         return None
-    if not 0 < seconds <= time.time() + 300 or not 0 <= nanos < 1000000000:
+    if not 0 < seconds or not 0 <= nanos < 1000000000:
         raise ValueError("invalid metadata timestamp")
+    if seconds > time.time() + 300:
+        raise FutureStamp("metadata timestamp in the future")
     return seconds
 
 
@@ -266,13 +273,26 @@ def schema(db, table, columns):
     return True
 
 
+MAX_STEP_FILTER = 20  # above this many step ids, decoding every row is cheaper than searching it
+
+
+def mentions(blobs, steps):
+    """The blobs that can hold one of these step ids: those containing its
+    bytes (a substring search, far cheaper than decoding the protobuf). It
+    may let others through, never drops one that holds the id."""
+    needles = [step.encode() for step in steps]
+    if len(needles) > MAX_STEP_FILTER:
+        return blobs
+    return (b for b in blobs if isinstance(b, bytes) and any(n in b for n in needles))
+
+
 def step_times(db, wanted):
     """Dates of generations without their own: their step's, if unique."""
     if not wanted or not schema(db, "steps", ("idx", "metadata")):
         return {}
     times = {key: set() for key in wanted}
     rows = db.execute("SELECT CASE WHEN length(metadata) <= ? THEN metadata END FROM steps", (MAX_BLOB,))
-    for (blob,) in rows:
+    for blob in mentions((blob for (blob,) in rows), {step for step, _ in wanted}):
         try:
             meta = fields(blob)
             key = (text(meta, 12), text(message(meta, 9), 7))
@@ -285,37 +305,92 @@ def step_times(db, wanted):
     return {key: next(iter(v)) for key, v in times.items() if len(v) == 1}
 
 
-def read_database(path):
-    """Read every generation of one conversation from a consistent snapshot."""
+DIGEST = 9  # bytes per settled row: 72 bits, 12 base64 characters
+
+
+def row_digest(blob):
+    return hashlib.blake2b(blob, digest_size=DIGEST).digest()
+
+
+def load_digests(value):
+    """The settled rows of a checkpoint; malformed: none, so every row is read again."""
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (TypeError, ValueError):
+        return frozenset()
+    return frozenset(raw[i:i + DIGEST] for i in range(0, len(raw), DIGEST)) if len(raw) % DIGEST == 0 else frozenset()
+
+
+def read_database(path, known=frozenset()):
+    """Read the generations of one conversation from a consistent snapshot.
+
+    `known` holds the digests of rows an earlier pass settled: these are not
+    parsed again. A digest covers the row's whole content, so a row rewritten
+    in place is read like a new one, wherever it is in the table. Returns the
+    dated rows, how many are unavailable, and the digests settled once these
+    rows are accepted.
+
+    A row is settled when no later change elsewhere can make it count: it was
+    accepted, it has no usage, or it can never be read. A row without a date
+    is not: its step may still come.
+    """
     db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
     try:
         db.execute("PRAGMA query_only = ON")
         db.execute("BEGIN")
         if not schema(db, "gen_metadata", ("idx", "data")):
-            return [], 0
+            return [], 0, []
         rows, skipped, uses = [], 0, {}
-        blobs = db.execute("SELECT CASE WHEN length(data) <= ? THEN data END FROM gen_metadata", (MAX_BLOB,))
-        for (blob,) in blobs:
-            try:
-                row = parse(blob)
-            except (ValueError, UnicodeError):
-                skipped += 1
-                continue
+        settled = {}  # digests, in row order
+        unchanged = False
+        generations = "SELECT CASE WHEN length(data) <= ? THEN data END FROM gen_metadata"
+
+        def used(row):
             valid = row["response_id"] and ID.fullmatch(row["response_id"])
             if valid:
                 uses.setdefault((row["step"], row["bot"]), set()).add(row["response_id"])
+            return valid
+
+        for (blob,) in db.execute(generations, (MAX_BLOB,)):
+            if not isinstance(blob, bytes):  # over the limit, or not a blob
+                skipped += 1
+                continue
+            digest = row_digest(blob)
+            if digest in known:
+                settled[digest] = unchanged = True
+                continue
+            try:
+                row = parse(blob)
+            except FutureStamp:
+                skipped += 1
+                continue
+            except (ValueError, UnicodeError):
+                skipped += 1
+                settled[digest] = True
+                continue
+            valid = used(row)
             if not any(row["usage"].values()):
+                settled[digest] = True
                 continue
             if not valid:
                 skipped += 1
+                settled[digest] = True
                 continue
+            row["digest"] = digest
             rows.append(row)
         # A step/bot key shared by two responses cannot tell which one a
-        # step's timestamp belongs to: those stay undated (skipped). Legacy
-        # rows still need their bot id; CLI 1.2.12 rows dated via request_id
-        # use the key (step, None), matching steps rows without a usage id.
-        # Req-only steps observed in real 1.2.12 databases carry no 9.7, but
-        # cover (step, request_id) too in case a variant stores it there.
+        # step's timestamp belongs to: those stay undated (skipped). The other
+        # response may be in a row not parsed above: look its step up there.
+        undated = {r["step"] for r in rows if r["occurred_at"] is None and r["step"]}
+        if undated and unchanged:
+            for blob in mentions((blob for (blob,) in db.execute(generations, (MAX_BLOB,))), undated):
+                with contextlib.suppress(ValueError, UnicodeError):
+                    if row_digest(blob) in known:
+                        used(parse(blob))
+        # Legacy rows still need their bot id; CLI 1.2.12 rows dated via
+        # request_id use the key (step, None), matching steps rows without a
+        # usage id. Req-only steps observed in real 1.2.12 databases carry no
+        # 9.7, but cover (step, request_id) too in case a variant stores it there.
         wanted = set()
         for r in rows:
             if r["occurred_at"] is not None or not r["step"]:
@@ -336,13 +411,14 @@ def read_database(path):
             if when is None:
                 skipped += 1
                 continue
+            settled[row["digest"]] = True
             # Never substitute a hook's current model for historical model IDs.
             model = None if row["model"] == "gemini-default" else row["model"]
             offset = datetime.datetime.fromtimestamp(when).astimezone().utcoffset()
             out.append({"response_id": row["response_id"], "session_id": path.stem,
                         "model": model, "occurred_at": when,
                         "utc_offset_min": int(offset.total_seconds() // 60), "usage": row["usage"]})
-        return out, skipped
+        return out, skipped, list(settled)
     finally:
         db.close()
 
@@ -398,8 +474,12 @@ def locked(path, wait=True):
 
 
 def save_state(path, state):
+    text = json.dumps(state)
+    with contextlib.suppress(OSError, ValueError):
+        if path.read_text() == text:
+            return  # an idle pass changes nothing
     temp = path.with_suffix(".tmp")
-    temp.write_text(json.dumps(state))
+    temp.write_text(text)
     os.replace(temp, path)
 
 
@@ -696,7 +776,10 @@ def collect_tokens(state_path):
     sources = [(hashlib.sha256(str(p.resolve()).encode()).hexdigest(), p) for p in databases()]
     # hashed path -> {"stamp": stamp once all of it was accepted,
     #                 "sent": {response id: output tokens accepted},
-    #                 "version": collector VERSION that wrote the stamp}.
+    #                 "rows": digests of the rows settled by then (base64),
+    #                 "version": collector VERSION that wrote stamp and rows}.
+    # A changed database is read again, but only rows without a digest in
+    # "rows" (new, rewritten in place, or still undated) are parsed.
     # A parser upgrade re-reads every database once: rows an older collector
     # skipped as unavailable may be supported now. The sent map still prevents
     # re-uploads (only new or grown responses are pending).
@@ -712,10 +795,12 @@ def collect_tokens(state_path):
             # accepted: a write during the read makes the next run read again.
             before = file_stamp(path)
             entry = files.setdefault(name, {"sent": {}})
-            if entry.get("stamp") == before and entry.get("version", 0) == VERSION:
+            current = entry.get("version", 0) == VERSION
+            if entry.get("stamp") == before and current:
                 continue
+            known = load_digests(entry.get("rows")) if current else frozenset()
             try:
-                entries, skipped = read_database(path)
+                entries, skipped, settled = read_database(path, known)
             except (sqlite3.DatabaseError, ValueError, UnicodeError) as error:
                 if transient(error):
                     print("ai-activity antigravity: conversation database busy; retry on next run",
@@ -724,6 +809,8 @@ def collect_tokens(state_path):
                 else:
                     print("ai-activity antigravity: unsupported or unreadable conversation database skipped "
                           "until it changes", file=sys.stderr)
+                    if not current:
+                        entry.pop("rows", None)  # another version's digests
                     entry.update(stamp=before, version=VERSION)
                 continue
             if skipped:
@@ -750,8 +837,11 @@ def collect_tokens(state_path):
                 upload({"messages": batch}, state, "upload_retry_at")
                 can_save = True
                 sent.update((row["response_id"], row["usage"]["output_tokens"]) for row in batch)
-            # Every response now in the database was accepted; forget removed ones.
-            entry.update(stamp=before, sent={rid: sent[rid] for rid in best}, version=VERSION)
+            # Every response now in the database was accepted. A full read also
+            # forgets the removed ones; otherwise the rows not parsed keep theirs.
+            if not known:
+                entry["sent"] = {rid: sent[rid] for rid in best}
+            entry.update(stamp=before, rows=base64.b64encode(b"".join(settled)).decode(), version=VERSION)
     finally:
         if can_save or "upload_retry_at" in state:
             save_state(state_path, stored)
