@@ -34,7 +34,7 @@
   requests; 100,000 ids: 21 s of CPU in 103 s, bound by the server); peak
   RSS ≤ 30 MB + 4 KB per id (64 MB at 10,000 ids, 314 MB at 100,000).
   Known over budget: a single transcript costs ~3× its size in RSS (211
-  MB: 625 MB; follow-ups #342 to #344).
+  MB: 625 MB; follow-ups #343 and #344).
   After a failed upload the worker stops before it reads the transcripts
   (issue #341): `claude-code-retry.json`, per target like the offsets, holds
   `{failures, at, delay, offsets}`. The delay is 30 s, doubled per
@@ -45,6 +45,14 @@
   message, like Antigravity's. Only the token run's uploads (batches,
   contexts, queued statuses) wait and count: the status line's worker
   reads no transcript and keeps retrying at each refresh.
+  Progress (issue #342): a run reads every changed file first, so the best
+  entry of a message id wins across files, and sends the ids in the order
+  they were first seen. `marks` says which file offsets hold once the first
+  N ids are accepted (at each file's end, and at the line that starts a
+  batch), and `offsets.json` is written after each accepted batch. An id's
+  later entries past such a mark are read and sent again after a cut; the
+  server's update rule makes that a replay. A session's context is
+  reapplied with its last batch, before that batch's offsets are saved.
 - Every collector keeps its progress (`offsets.json`, `codex.json`,
   `opencode.json`, `antigravity.json`; Cursor uses `cursor.db`) per target:
   JSON `{"targets": {"<fp>": {…}}}`, or Cursor's `targets` table.

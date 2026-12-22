@@ -283,9 +283,10 @@ exit:
   sessions. It also replaces the rows the old snapshot collector sent for
   those sessions, which counted most API calls twice.
 - How far each file was sent is kept in `~/.cache/ai-activity/offsets.json`,
-  per server and device key, and only moves forward once the server
-  accepted everything, so nothing is lost while the server is down: the
-  next run sends the backlog. A new server or key starts from nothing,
+  per server and device key, and only moves forward past what the server
+  accepted (saved after each batch of 400 messages), so nothing is lost
+  while the server is down: the next run sends the backlog, and one cut
+  short resumes after its last accepted batch. A new server or key starts from nothing,
   so its first run sends the whole history. Delete that file to send
   everything again (safe: the server stores each message id once).
 - After a refused or failed upload, the hooks leave that server alone for
@@ -908,9 +909,9 @@ Each tool has one Python script in `collectors/`. They share the same design:
   sent is kept under `~/.cache/ai-activity/` (JSON offsets/checkpoints, or
   Cursor's SQLite journal), saved after the server accepted it. Codex saves
   each accepted file as it goes and when a run ends (including a failure or
-  timeout); Cursor and OpenCode save after each accepted batch; Antigravity
-  saves accepted responses when a pass ends (including a failed pass);
-  Claude Code saves once all of a run's uploads were accepted. While the
+  timeout); Claude Code, Cursor and OpenCode save after each accepted batch;
+  Antigravity saves accepted responses when a pass ends (including a failed
+  pass). While the
   server is down unaccepted work stays queued: the next run sends the
   backlog with its original times. Delete JSON progress, or run Cursor with
   `--replay`, to resend history; the server stores each message once, and
@@ -1015,9 +1016,9 @@ How each one is started:
 
 Claude Code, Codex, Cursor and OpenCode runs give up after 15 minutes
 (Antigravity runs have no time limit). Progress already recorded is kept:
-Codex saves each accepted file as it goes and at exit, Cursor and OpenCode
-after each accepted batch, Antigravity each accepted response when its pass
-ends, and Claude Code once all of a run's uploads were accepted. The
+Codex saves each accepted file as it goes and at exit, Claude Code, Cursor
+and OpenCode after each accepted batch, and Antigravity each accepted
+response when its pass ends. The
 payloads each script sends are described in [the ingestion reference](docs/ingestion.md).
 
 ## Collector CI

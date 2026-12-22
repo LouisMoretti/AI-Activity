@@ -213,4 +213,104 @@ describe("Claude Code collector: failed and interrupted uploads", () => {
     assert.equal(received[0].rate_limits.five_hour.used_percentage, 5);
     assert.deepEqual(retry(), before);
   });
+
+  test("a run cut short keeps its accepted batches: the next one resumes after them", async () => {
+    // Three files, read in no particular order: 1,300 messages in batches of 400.
+    const sizes = [600, 450, 250];
+    const files = sizes.map((n, f) =>
+      write(`${f}.jsonl`, Array.from({ length: n }, (_, i) => entry(`msg_${f}_${i}`, 5, `s${f}`)).join("")));
+    const everything = sizes.flatMap((n, f) => Array.from({ length: n }, (_, i) => `msg_${f}_${i}`));
+    answer = (n) => [n <= 2 ? 200 : 500];
+    const first = await run();
+    assert.equal(first.code, 1);
+    assert.deepEqual(first.batches.map((b) => b.length), [400, 400, 400]);
+    const accepted = new Set(ids(first.batches.slice(0, 2).flat()));
+    elapse();
+    answer = () => [200];
+    const second = await run();
+    assert.equal(second.code, 0, second.stderr);
+    assert.deepEqual(ids(second.batches.flat()).sort(), everything.filter((id) => !accepted.has(id)).sort(),
+      "exactly what was not accepted, even inside one file");
+    for (const f of files) assert.equal(offsets()[f], fs.statSync(f).size);
+    assert.equal((await run()).batches.length, 0);
+  });
+
+  test("a killed run keeps its accepted batches", async () => {
+    write("a.jsonl", Array.from({ length: 900 }, (_, i) => entry(`msg_${i}`, 5)).join(""));
+    let child;
+    answer = (n) => {
+      if (n === 2) child.kill("SIGKILL"); // the second batch arrives, its answer does not
+      return [200];
+    };
+    received = [];
+    await new Promise((resolve) => {
+      const env = { ...process.env, HOME: home, USERPROFILE: home, AI_ACTIVITY_URL: base, AI_ACTIVITY_KEY: KEY };
+      child = execFile(PYTHON, [SCRIPT, "--worker"], { env, windowsHide: true }, resolve);
+    });
+    assert.equal(received.length, 2);
+    const next = await run();
+    assert.deepEqual(next.batches.map((b) => b.length), [400, 100]);
+    assert.equal(next.batches[0][0].message_id, "msg_400");
+  });
+
+  test("the best entry of a message id spread across files wins, also around a cut", async () => {
+    // Every id is partial in one file and final in another; both files are longer than a batch.
+    const n = 500;
+    write("one.jsonl", Array.from({ length: n }, (_, i) => entry(`msg_${i}`, i % 2 ? 1 : 100, "one")).join(""));
+    write("two.jsonl", Array.from({ length: n }, (_, i) => entry(`msg_${n - 1 - i}`, (n - 1 - i) % 2 ? 100 : 1, "two")).join(""));
+    answer = (k) => [k === 1 ? 200 : 503];
+    const first = await run();
+    assert.deepEqual(first.batches.map((b) => b.length), [400, 100]);
+    for (const m of first.batches.flat()) assert.equal(m.usage.output_tokens, 100, m.message_id);
+    elapse();
+    answer = () => [200];
+    const second = await run();
+    assert.equal(second.code, 0, second.stderr);
+    // As the server does: more output tokens replace, anything else is a replay.
+    const stored = new Map();
+    for (const m of [...first.batches[0], ...second.batches.flat()]) {
+      if (m.usage.output_tokens > (stored.get(m.message_id)?.usage.output_tokens ?? -1)) stored.set(m.message_id, m);
+    }
+    assert.equal(stored.size, n);
+    for (const m of stored.values()) assert.equal(m.usage.output_tokens, 100, m.message_id);
+    assert.equal((await run()).batches.length, 0);
+  });
+
+  test("at equal counts the session's own file wins over a subagent's, whatever the order", async () => {
+    const both = ["msg_1", "msg_2"].map((id) => entry(id, 7, "main", { requestId: "r" })).join("");
+    write("main/subagents/agent-x.jsonl", both.replaceAll("claude-test", "from-agent"));
+    write("main.jsonl", both);
+    write("zz/subagents/agent-y.jsonl", both.replaceAll("claude-test", "from-agent"));
+    assert.deepEqual((await run()).batches.flat().map((m) => [m.message_id, m.model]).sort(),
+      [["msg_1", "claude-test"], ["msg_2", "claude-test"]]);
+  });
+
+  test("a partial last line is read again once complete, a partial message replaced by its final one", async () => {
+    const whole = entry("msg_a", 1);
+    const late = entry("msg_é", 9);
+    const cut = Buffer.from(late).indexOf(Buffer.from("é")) + 1; // inside a character
+    const file = write("s.jsonl", Buffer.concat([Buffer.from(whole), Buffer.from(late).subarray(0, cut)]));
+    assert.deepEqual((await run()).batches.map(ids), [["msg_a"]]);
+    assert.equal(offsets()[file], Buffer.byteLength(whole));
+    assert.equal((await run()).batches.length, 0, "still being written");
+    fs.appendFileSync(file, Buffer.concat([Buffer.from(late).subarray(cut), Buffer.from(entry("msg_a", 50))]));
+    const [batch] = (await run()).batches;
+    assert.deepEqual(batch.map((m) => [m.message_id, m.usage.output_tokens]), [["msg_é", 9], ["msg_a", 50]]);
+    assert.equal(offsets()[file], fs.statSync(file).size);
+  });
+
+  test("a session's context follows its last batch; without it, that batch is not over", async () => {
+    write("s.jsonl", Array.from({ length: 500 }, (_, i) => entry(`msg_${i}`, 5)).join(""));
+    fs.mkdirSync(path.dirname(cache("x")), { recursive: true });
+    const context = { session_id: "s", used_pct: 37, window_size: 200000 };
+    fs.writeFileSync(cache("status.json"), JSON.stringify({
+      targets: { [collectorTarget(base, KEY)]: { contexts: { s: { context, occurred_at: 1790000000 } } } },
+    }));
+    answer = (n) => [n <= 2 ? 200 : 503];
+    const first = await run();
+    assert.deepEqual(first.bodies.map((b) => b.messages?.length ?? b.context), [400, 100, context]);
+    elapse();
+    answer = () => [200];
+    assert.deepEqual((await run()).bodies.map((b) => b.messages?.length ?? b.context), [100, context]);
+  });
 });
