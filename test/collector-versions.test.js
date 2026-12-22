@@ -33,7 +33,7 @@ const RECORDED = {
   cursor: { version: 3, sha256: "0891a29c256fbc25c83f42bccd66ef72d1763876906cb34181d9223faf9383e9" },
   "claude-code": { version: 5, sha256: "6b28ac8cc286e14b4f1f81bb76f80ce5a9a26ce864aa423500ba6b002ee99374" },
   codex: { version: 4, sha256: "efba1385c446ffb79b2f9407fd1971d39ce53b2d6a7f2edc6e088b5e922cd7b0" },
-  antigravity: { version: 7, sha256: "6837456e795b1937a30a9ebfcd0e17a99291d94237a08d10c3c5f009e9cec0c6" },
+  antigravity: { version: 7, sha256: "c7d2b9a62965348cad166a135b76874f2a152dd1f477949fc0e5859cffbef9b6" },
   opencode: { version: 3, sha256: "d451f962f872e87818cb8a3465e283b0331879e603b5353050e1d9203e0fd456" },
 };
 const digest = (tool) => createHash("sha256").update(FILES[tool].map(read).join("\0")).digest("hex");
@@ -81,7 +81,7 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 try:
     if hasattr(m, "upload"):
-        m.upload({"messages": []}, {}, "retry_at")
+        m.upload({"messages": []})
     else:
         m.post({"messages": []})
     print("ok")

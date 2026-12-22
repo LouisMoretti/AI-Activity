@@ -41,7 +41,8 @@
 //   hook bursts: one pass at a time, at most one waiting worker, every worker
 //     exits, locks free
 //   unavailable server: <= 1 request per run, <= 2 x worker CPU, exit 1,
-//     nothing saved without progress; 429/503: no request while deferred
+//     only the back-off saved without progress; no request and no database
+//     read during the back-off, whatever the failure (30 s to 15 min)
 //   stuck server: a run ends within the 30 s socket timeout, or 60 s with a
 //     server that answers one byte every few seconds (issue #349)
 //   busy databases: <= 5 s of waiting per pass, however many are locked
@@ -693,7 +694,7 @@ async function main() {
       add("connection refused", runs, "fails at the first upload");
       const h = makeHome("f-refused2", d, () => closed);
       await run(h);
-      add("connection refused, run again on the same state", await repeat(REPEATS, () => run(h)), `state ${stateSize(h)} B: nothing saved, the first database is read again`);
+      add("connection refused, run again on the same state", await repeat(REPEATS, () => run(h)), "backing off: no request, no database read (before v7: the first database read again)");
     }
     // 429 / 503 with Retry-After
     for (const [code, retry] of [[429, "30"], [503, "30"]] as const) {
@@ -705,7 +706,11 @@ async function main() {
       add(`${code} Retry-After ${retry}: next runs while deferred`, again, "no request, no database read");
     }
     proxy.mode = { kind: "status", code: 500 };
-    add("500 without Retry-After", await repeat(REPEATS, () => run(makeHome("f-500", d, url))), "no backoff: the next hook tries again");
+    {
+      const homes = Array.from({ length: REPEATS }, () => makeHome("f-500", d, url));
+      add("500 without Retry-After: first run", await repeat(REPEATS, (i) => run(homes[i])));
+      add("500 without Retry-After: next run", await repeat(REPEATS, (i) => run(homes[i])), "backing off (before v7: a new attempt each time)");
+    }
     proxy.mode = { kind: "ack" };
     // Stuck servers (30 s urllib timeout)
     if (!QUICK) {

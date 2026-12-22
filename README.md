@@ -646,9 +646,17 @@ What it does:
 - Unconfigured URL/key placeholders exit before reading history. The first
   HTTP/network failure on a usage upload stops the pass, including quota
   probing. A request fails after 30 seconds without progress, and after 60
-  seconds in all, even if the server keeps answering a byte at a time. HTTP 429/503 honor `Retry-After` (seconds or HTTP date; bounded
-  to one day, with a one-minute fallback). Device keys are never forwarded
+  seconds in all, even if the server keeps answering a byte at a time. Device keys are never forwarded
   through redirects.
+- After a failed usage upload of any kind (no connection, a timeout, a
+  refusal) it backs off: 30 seconds, doubling with each failure in a row up
+  to 15 minutes, or the server's `Retry-After` (seconds or HTTP date) when
+  that is longer, at most a day. Until then a run stops before it opens any
+  conversation database, says so on stderr and exits 1, runs by hand
+  included. The first hook or run after that sends the backlog. The back-off
+  is kept per server and key in `antigravity.json`: an accepted request
+  clears it, and so does deleting the file (which resends everything). A
+  locked or unreadable database is not a failed upload.
 - A generation without its own timestamp takes its step's, streamed from
   the same snapshot, only when its step/bot key belongs to one response;
   otherwise it is skipped with a warning, never dated by import time, and
@@ -978,7 +986,7 @@ Each tool has one Python script in `collectors/`. They share the same design:
 | `codex.py` | `~/.codex/ai-activity-codex.py` | the `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd` hooks; by hand or cron | `~/.codex/sessions`, `~/.codex/archived_sessions` (`CODEX_HOME`) | `codex.json` (byte offset and parser state per rollout) | `codex.lock`, `codex-waiter.lock` |
 | `cursor.py` | `~/.cursor/hooks/ai-activity-cursor.py` (Windows: `ai-activity-cursor.ps1` next to it) | `afterAgentResponse` user hook; by hand or cron | stdin metrics, then `cursor.db` | `cursor.db` (metrics and one revision checkpoint per target; `--replay` resets the current target) | SQLite transactions, `cursor-db-init.lock`, `cursor.lock`, `cursor-waiter.lock` |
 | `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and on `session.idle`; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database, and the messages accepted in that millisecond) | `opencode.lock` |
-| `antigravity.py` | `~/.gemini/ai-activity-antigravity.py` (`GEMINI_CLI_HOME`) | the `PostInvocation` and `Stop` hooks; by hand or cron | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/*.db` (`GEMINI_CLI_HOME`); quotas from `agy`, opt-in | `antigravity.json` (per database checkpoints), `antigravity-quota.json` (quota probe throttle) | `antigravity.lock`, `antigravity-waiter.lock`, `antigravity-quota.lock` |
+| `antigravity.py` | `~/.gemini/ai-activity-antigravity.py` (`GEMINI_CLI_HOME`) | the `PostInvocation` and `Stop` hooks; by hand or cron | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/*.db` (`GEMINI_CLI_HOME`); quotas from `agy`, opt-in | `antigravity.json` (per database checkpoints, the back-off after a failed upload), `antigravity-quota.json` (quota probe throttle) | `antigravity.lock`, `antigravity-waiter.lock`, `antigravity-quota.lock` |
 
 How each one is started:
 
@@ -1018,7 +1026,9 @@ How each one is started:
   active worker plus one waiter. A launch failure writes stderr and the
   hook still answers JSON and exits 0. Antigravity runs have no time limit
   for reading a large history; each upload (60 seconds) and the wait for
-  busy databases (5 seconds per run) do.
+  busy databases (5 seconds per run) do. During the back-off after a failed
+  upload it exits 1 without reading any database, and says when it will try
+  again.
 
 Claude Code, Codex, Cursor and OpenCode runs give up after 15 minutes
 (Antigravity runs have no overall limit, only one per upload and one on

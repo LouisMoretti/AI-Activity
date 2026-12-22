@@ -402,6 +402,18 @@ test("installed Antigravity hook uploads its conversation once", async () => {
     assert.ok(await waitFor(() => f.wire.captured.length === 1, f.wire.errors));
     assert.ok(await processesGone(f.home));
     assert.equal((await f.summary()).events, 0);
+    // The refusal starts a back-off: a hook during it sends nothing.
+    assert.equal((await runHook()).code, 0);
+    assert.ok(await processesGone(f.home));
+    assert.equal(f.wire.captured.length, 1);
+    // As if it had passed: the next one sends the backlog.
+    const statePath = path.join(f.home, ".cache", "ai-activity", "antigravity.json");
+    const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    for (const { retry } of Object.values(state.targets)) {
+      retry.failed_at -= 3600;
+      retry.retry_at -= 3600;
+    }
+    fs.writeFileSync(statePath, JSON.stringify(state));
     assert.equal((await runHook()).code, 0);
     assert.ok(await waitFor(async () => (await f.summary()).events === 1, f.wire.errors));
     assert.ok(await processesGone(f.home));

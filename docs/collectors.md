@@ -192,6 +192,14 @@
   OS) besides the 30 s socket timeout. Busy databases have 5 s per pass
   together (`begin`: only time spent waiting for a lock counts); after that a
   locked one fails at once, the others are still read, and the run exits 1.
+  Any failed token upload starts a back-off noted in the target's checkpoints
+  as `"retry": {failures, failed_at, retry_at}`: 30 s doubling to 15 minutes,
+  or a longer `Retry-After` of at most a day. Runs check it with the lock
+  held, before any database is opened, and stop with a stderr line and exit 1.
+  An accepted request removes it. It is ignored when it cannot be right: a
+  failure in the future (the clock moved back), a wait of over a day, or
+  values of another type. v6's `upload_retry_at` (429/503 only) is dropped.
+  The quota probe keeps its own delays in `antigravity-quota.json`.
   Checkpoints are `~/.cache/ai-activity/antigravity.json` (per target and
   conversation database, saved when a pass ends, even a failed one, and not
   rewritten when nothing changed). A database whose `stamp` changed is read

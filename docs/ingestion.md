@@ -249,6 +249,10 @@ each conversation database under
   Activity URL/key. A report other than `SUCCESS`, invalid JSON, and
   unknown, disabled, duplicate (same pool and window), other-window or
   out-of-range buckets are dropped.
+- After a refused or failed usage upload the collector backs off before it
+  reads any database again: 30 seconds doubling to 15 minutes, or
+  `Retry-After` (seconds or a date, at most a day) when longer. An accepted
+  batch clears it.
 - Quota uploads back off on their own (five minutes after a failure, or
   `Retry-After`), so they never delay usage uploads.
 

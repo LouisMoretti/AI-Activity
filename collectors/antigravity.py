@@ -778,8 +778,8 @@ def post(request):
     return done["answer"]
 
 
-def upload(payload, state, retry_key):
-    """POST one batch; HTTP 429/503 store the server's Retry-After in state[retry_key]."""
+def upload(payload):
+    """POST one batch; raises unless the server accepted all of it."""
     request = urllib.request.Request(SERVER.rstrip("/") + "/api/ingest/antigravity",
         data=json.dumps(dict(payload, collector=COLLECTOR)).encode(),
         headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
@@ -788,23 +788,53 @@ def upload(payload, state, retry_key):
         if error.code == 426:  # too old for this server: nothing is accepted until updated
             with contextlib.suppress(ValueError):
                 report_update(json.loads(hint))
-        if error.code in (429, 503):
-            header = str(error.headers.get("Retry-After", "")).strip()
-            try:
-                if header.isdigit():
-                    delay = float(header)
-                else:
-                    delay = parsedate_to_datetime(header).timestamp() - time.time()
-            except (ValueError, TypeError, OverflowError):
-                delay = 60
-            state[retry_key] = int(time.time() + min(86400, max(1, delay)))
         raise error
     result = json.loads(body)
     if not isinstance(result, dict) or result.get("ok") is not True \
             or result.get("messages") != len(payload["messages"]):
         raise ValueError("server did not accept every metadata entry")
-    state.pop(retry_key, None)
     report_update(result)
+
+
+RETRY_MIN = 30  # seconds without token uploads after a first failure, doubled by each one in a row
+RETRY_MAX = 900
+RETRY_AFTER_MAX = 86400  # a longer Retry-After from the server counts as this
+
+
+def retry_after(error):
+    """The seconds an HTTP refusal asks to wait (Retry-After: seconds or a
+    date), at most RETRY_AFTER_MAX; None without a valid one."""
+    headers = getattr(error, "headers", None)
+    value = str(headers.get("Retry-After", "") if headers else "").strip()
+    try:
+        delay = float(value) if value.isdigit() else parsedate_to_datetime(value).timestamp() - time.time()
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+    return max(0, min(RETRY_AFTER_MAX, delay))
+
+
+def back_off(state, error):
+    """Note a failed token upload in this target's state: until when runs stop
+    before reading any database."""
+    retry = state.get("retry")
+    failures = retry.get("failures") if isinstance(retry, dict) else 0
+    failures = min(failures, 10) if type(failures) is int and failures > 0 else 0
+    now = time.time()
+    delay = max(min(RETRY_MAX, RETRY_MIN * 2 ** failures), retry_after(error) or 0)
+    state["retry"] = {"failures": failures + 1, "failed_at": now, "retry_at": now + delay}
+
+
+def backing_off(state):
+    """Seconds left of this target's back-off, 0 if none. One that cannot be
+    right is ignored: a failure in the future (the clock moved back), or a wait
+    longer than any this collector sets."""
+    retry = state.get("retry")
+    if not isinstance(retry, dict):
+        return 0
+    failed, until, now = retry.get("failed_at"), retry.get("retry_at"), time.time()
+    if type(failed) not in (int, float) or type(until) not in (int, float):
+        return 0
+    return until - now if failed <= now < until <= now + RETRY_AFTER_MAX else 0
 
 
 class Uploads:
@@ -837,7 +867,12 @@ class Uploads:
         if not self.queue:
             return
         self.refused = True  # until accepted: whatever goes wrong ends the pass
-        upload({"messages": [row for _, row, _ in self.queue]}, self.state, "upload_retry_at")
+        try:
+            upload({"messages": [row for _, row, _ in self.queue]})
+        except Exception as error:
+            back_off(self.state, error)
+            raise
+        self.state.pop("retry", None)
         self.refused, self.accepted = False, True
         for entry, row, done in self.queue:
             entry["sent"][row["response_id"]] = row["usage"]["output_tokens"]
@@ -863,11 +898,6 @@ def report_update(answer):
             path.unlink()
 
 
-def deferred(state, key):
-    retry = state.get(key, 0)
-    return type(retry) in (int, float) and time.time() < retry <= time.time() + 86400
-
-
 def transient(error):
     """Busy/locked SQLite clears up; any other failure only changes with the file."""
     text = str(error).lower()
@@ -877,9 +907,13 @@ def transient(error):
 def collect_tokens(state_path):
     """Upload new or grown responses of changed databases; True if one was busy."""
     stored, state, can_save = for_target(load_state(state_path))
-    # A new target is only saved once this run achieved something.
-    if deferred(state, "upload_retry_at"):
-        raise RuntimeError("upload retry deferred by server")
+    # A new target is only saved once this run achieved something, or failed to upload.
+    state.pop("upload_retry_at", None)  # up to v6: only a 429 or 503 was noted, without its time
+    wait = backing_off(state)
+    if wait:
+        print("ai-activity antigravity: the last upload failed; next try in %d s (nothing is lost)"
+              % (wait + 1), file=sys.stderr)
+        raise RuntimeError("backing off after a failed upload")
     sources = [(hashlib.sha256(str(p.resolve()).encode()).hexdigest(), p) for p in databases()]
     # hashed path -> {"stamp": stamp once all of it was accepted,
     #                 "sent": {response id: output tokens accepted},
@@ -960,7 +994,7 @@ def collect_tokens(state_path):
             raise
         uploads.flush()
     finally:
-        if can_save or uploads.accepted or "upload_retry_at" in state:
+        if can_save or uploads.accepted or "retry" in state:
             save_state(state_path, stored)
     return failed
 
@@ -971,14 +1005,22 @@ def collect_quotas(state_path):
     tried = state.get("tried_at", 0)
     if type(tried) not in (int, float) or not 0 <= tried <= time.time():
         tried = 0
-    if deferred(state, "retry_at") or time.time() - tried < (300 if state.get("failed") else 60):
+    retry = state.get("retry_at", 0)
+    deferred = type(retry) in (int, float) and time.time() < retry <= time.time() + RETRY_AFTER_MAX
+    if deferred or time.time() - tried < (300 if state.get("failed") else 60):
         return
     state.update(tried_at=int(time.time()), failed=True)
     save_state(state_path, state)  # a killed probe keeps its throttle
     try:
         for report in read_quotas():
-            upload(report, state, "retry_at")
+            upload(report)
+            state.pop("retry_at", None)
         state["failed"] = False
+    except urllib.error.HTTPError as error:
+        if error.code in (429, 503):
+            delay = retry_after(error)
+            state["retry_at"] = int(time.time() + max(1, 60 if delay is None else delay))
+        raise
     except QuotaUnavailable as error:
         print("ai-activity antigravity: quota report unavailable (%s); usage collection continues" % error,
               file=sys.stderr)
