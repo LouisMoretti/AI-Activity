@@ -273,6 +273,12 @@ test("installed Codex Stop hook uploads a rollout and its quotas once", async ()
     assert.ok(await waitFor(() => f.wire.captured.length === 1, f.wire.errors));
     assert.ok(await processesGone(f.home));
     assert.equal((await f.summary()).events, 0);
+    // The next hook waits after a failed upload (issue #338): nothing is sent.
+    assert.equal((await runHook()).code, 0);
+    assert.ok(await processesGone(f.home));
+    assert.equal(f.wire.captured.length, 1);
+    // As if the wait were over.
+    fs.rmSync(path.join(f.home, ".cache", "ai-activity", "codex-retry.json"));
     assert.equal((await runHook()).code, 0);
     assert.ok(await waitFor(async () => (await f.summary()).events === 1, f.wire.errors));
     assert.ok(await processesGone(f.home));

@@ -37,7 +37,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 // @ts-ignore: untyped JS test harness (boots the real server)
-import { startServer, newDevice, collectorTarget } from "../../test/helpers.js";
+import { fakeGithub, startServer, newDevice, collectorTarget } from "../../test/helpers.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PYTHON = process.env.PYTHON || "python3";
@@ -424,6 +424,8 @@ class Home {
     const mine = parsed.targets?.[collectorTarget(this.base, this.key)] ?? {};
     return { bytes: fs.statSync(file).size, files: Object.keys(mine).filter((k) => k !== "fields").length };
   }
+  /** As if the wait after a failed upload were over (no-op for collectors before v5, which have none). */
+  endBackoff() { fs.rmSync(path.join(this.cache, "codex-retry.json"), { force: true }); }
   /** Collector processes of this home still alive. */
   alive(): number { return collectorProcesses(this.dir); }
   async idle(ms = 60_000) {
@@ -529,6 +531,7 @@ async function main() {
   const root = fs.mkdtempSync(path.join(args.tmp, "ai-activity-bench-codex-"));
   const proxy = new CountingProxy();
   await proxy.start();
+  await fakeGithub(); // before scenarios that boot their servers in parallel
   fs.writeFileSync(path.join(root, "measure.py"), MEASURE_PY);
   fs.writeFileSync(path.join(root, "hookrun.py"), HOOKRUN_PY);
   fs.writeFileSync(path.join(root, "hold.py"), HOLD_PY);
@@ -746,18 +749,25 @@ async function main() {
       check(stored(acc.srv).rows === ds.responses + 3 * reps, "big: tail appends stored once");
       await stopServer(acc.srv);
     }
-    // Server refusing: each run reads and parses the whole rollout before its first post fails.
+    // Server refusing: the first run reads and parses the whole rollout before its post fails,
+    // the next hooks (before the back-off ends) stop before reading it.
+    const waiting: Metrics[] = [];
     {
       const { home, acc } = await freshHome("big-refused", ds);
       bench.proxy.mode.set(home.key, { kind: "status", code: 503 });
-      for (let i = 0; i < reps; i++) refused.push(await worker(home));
+      for (let i = 0; i < reps; i++) {
+        home.endBackoff();
+        refused.push(await worker(home));
+        waiting.push(await worker(home));
+      }
       await stopServer(acc.srv);
     }
     emit({ title: "One large rollout", head: HEAD, rows: [
       summarize(`import, ${ds.responses} responses, ${(ds.bytes / 2 ** 20).toFixed(0)} MiB in one file`, runs),
       summarize("then 3 responses appended (tail read from the saved offset)", tails),
-      summarize("server answering 503: every run re-reads and re-parses the file before its first post fails", refused),
-    ], notes: [NOTE_COLS, `The whole unread part of a rollout is read into memory at once (\`f.read(size - offset)\`), decoded, and split: peak RSS follows the size of what is read in one go.`] });
+      summarize("server answering 503: a run that tries to upload", refused),
+      summarize("server answering 503: the hook right after it", waiting),
+    ], notes: [NOTE_COLS, "A rollout is read in pieces of 8 MiB, but its responses are all held until it is read: peak RSS follows their number."] });
   });
 
   // ----------------------------------------------------------- many
@@ -782,7 +792,7 @@ async function main() {
       head: ["homes", "worker runs to finish (median / max)", "wall s to finish (median / max)", "runs refused with 429 (median / max)", "CPU ms per run (median / max)", "total CPU ms (median / max)", "requests per run (median / max)", "codex.json KiB"],
       rows: [[String(out.length), mm(out.map((o) => o.runs.length), 0), mm(out.map((o) => o.seconds), 0), mm(out.map((o) => o.runs.filter((m) => m.statuses["429"]).length), 0),
         mm(all.map((m) => m.cpu), 0), mm(out.map((o) => o.runs.reduce((a, m) => a + m.cpu, 0)), 0), mm(all.map((m) => m.requests), 0), mm(out.map((o) => (o.st?.bytes ?? 0)), 1, 1024)]],
-      notes: ["The collector posts once per rollout (one request per file, however few responses it holds), and the server accepts 300 such requests at once then 5 per second per device key and tool. A run that gets a 429 stops (exit 1, no use of Retry-After), the next hook goes on from the files already accepted."] });
+      notes: ["Rollouts share requests (up to 400 responses, 100 rollouts and 240 KiB each; collectors before v5 post once per rollout), and the server accepts 300 requests at once then 5 per second per device key and tool. A run that gets a 429 stops (exit 1), a later hook goes on from the files already accepted."] });
     fs.rmSync(ds.dir, { recursive: true, force: true });
   });
 
@@ -796,7 +806,7 @@ async function main() {
       { label: "server never answers (60 s urllib timeout)", mode: { kind: "hang" } },
       { label: "slow server, 1 s per request", mode: { kind: "delay", ms: 1000 } },
     ];
-    const rows: string[][] = [], progress: string[][] = [];
+    const rows: string[][] = [], next: string[][] = [], progress: string[][] = [];
     for (const c of cases) {
       const homes = await Promise.all(Array.from({ length: reps }, async (_, i) => {
         const { home, acc } = await freshHome(`fail-${cases.indexOf(c)}-${i}`, ds);
@@ -814,10 +824,13 @@ async function main() {
       const runs = await Promise.all(homes.map(({ home }) => worker(home)));
       rows.push(summarize(c.label, runs));
       const after = homes.map(({ home }) => home.state()?.files ?? 0);
-      // Same state, server back: nothing is lost, the next run sends the backlog.
+      // The next hook, with the server still failing.
+      next.push(summarize(c.label, await Promise.all(homes.map(({ home }) => worker(home)))));
+      // Same state, server back and the back-off over: nothing is lost, the next run sends the backlog.
       const recovered = [];
       for (const { home, acc } of homes) {
         bench.proxy.mode.set(home.key, { kind: "pass" });
+        home.endBackoff();
         if (c.mode === "refused") await bench.proxy.listenOn(Number(new URL(home.base).port));
         recovered.push(await worker(home));
         check(stored(acc.srv).rows === ds.responses, `failures (${c.label}): backlog fully sent once the server is back`);
@@ -826,7 +839,9 @@ async function main() {
       progress.push([c.label, `${median(after)} of ${ds.files}`, mm(recovered.map((m) => m.requests), 0), mm(recovered.map((m) => m.cpu), 0)]);
     }
     emit({ title: `One worker run against a failing server (${ds.name}: ${ds.responses} responses in ${ds.files} rollouts)`, head: HEAD, rows,
-      notes: [NOTE_COLS, "A run stops at its first failed post and exits 1 (no retry inside a run; the next hook retries). The hang case ends when urllib's 60 s timeout fires; during it the run holds `codex.lock` and sleeps (no CPU)."] });
+      notes: [NOTE_COLS, "A run stops at its first failed post and exits 1 (no retry inside a run). The hang case ends when urllib's 60 s timeout fires; during it the run holds `codex.lock` and sleeps (no CPU)."] });
+    emit({ title: "The next hook, right after that run, with the server still failing", head: HEAD, rows: next,
+      notes: ["From v5 on, a run stops before reading any rollout while the back-off of an earlier failure lasts (exit 1)."] });
     emit({ title: "Progress after the failure, and the run once the server is back", head: ["case", "rollouts with saved progress (median)", "requests of the recovery run (median / max)", "CPU ms of the recovery run"], rows: progress });
   });
 
@@ -854,6 +869,7 @@ async function main() {
         progress.push(home.state()?.files ?? 0);
         bench.proxy.mode.set(home.key, { kind: "pass" });
         home.install(bench.proxy.url, acc.key); // no limit patch
+        home.endBackoff(); // the limit hit during a request, which counts as a failed upload
         resumed.push(await worker(home));
         check(stored(acc.srv).rows === ds.responses, `limit (${c.label}): resumed run completes the import exactly once`);
         await stopServer(acc.srv);

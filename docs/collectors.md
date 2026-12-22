@@ -89,7 +89,18 @@
   not follow a session's length; offsets in `~/.cache/ai-activity/codex.json`, saved
   as files are accepted (at most every 10 seconds) and when a run ends,
   even cut short by an error or the 15-minute limit; locks `codex.lock` and
-  `codex-waiter.lock`). `Stop` does not fire on rate-limit
+  `codex-waiter.lock`). `Uploads` coalesces rollouts into requests (`BATCH`
+  400 responses, `ROLLOUTS` 100 rollouts, `BODY_LIMIT` 240 KiB, below the
+  server's 256 KB) and moves a rollout's offset only once the request with its
+  last response was accepted; each request carries the context and limits of
+  every rollout it holds a part of (`snapshots`, §5). `Backoff` holds uploads
+  after a failed one, checked once `codex.lock` is held and before the offsets
+  or any rollout are read: 30 s, doubled by each failure in a row up to
+  15 minutes, or a longer valid `Retry-After` (at most a day), per target in
+  `codex-retry.json`, cleared by a success. An invalid entry, or a failure
+  dated in the future (the clock moved back), holds nothing up. A run that has
+  to wait says so on stderr and exits 1, like Antigravity's: on Linux the hook
+  runs the script without a flag, so it cannot be told from a run by hand. `Stop` does not fire on rate-limit
   stops (upstream Codex bug), so `UserPromptSubmit` is the backstop that
   posts the exhausted quota's final snapshot on the next prompt. `SessionEnd`
   flushes remaining rollout lines when the main session closes (possibly

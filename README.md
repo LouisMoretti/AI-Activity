@@ -472,6 +472,18 @@ What it does on every prompt, after every tool call, at the end of a turn, and w
   separate spool needed): the next turn sends the rest of the backlog with
   its original times. Delete that file to send everything again (safe: the
   server stores each response once).
+- Rollouts share requests: up to 400 responses, 100 rollouts and 240 KiB in
+  each, so importing hundreds of past sessions takes a few requests instead
+  of one per session. A rollout counts as sent once the request holding its
+  last response was accepted.
+- After a refused or failed upload (`429`, `503`, no connection, no
+  answer…), runs stop before reading any rollout for 30 seconds, doubled by
+  each failure in a row up to 15 minutes, or for the server's `Retry-After`
+  when that is longer (at most a day). The next hook after that sends the
+  backlog; a success clears the wait. It is kept per server and device key
+  in `~/.cache/ai-activity/codex-retry.json`: a run by hand or from cron
+  during the wait says how long is left on stderr and exits 1; delete that
+  file to retry now.
 - `PostToolUse` sends a long turn's usage while it runs (Codex writes each
   response to the rollout as it comes), so the dashboard follows the turn
   instead of catching up at its end. A reply without any tool call waits
@@ -962,7 +974,7 @@ Each tool has one Python script in `collectors/`. They share the same design:
 | Script | Copy to | Run by | Reads | Progress file | Locks |
 | --- | --- | --- | --- | --- | --- |
 | `claude-code.py` | `~/.claude/ai-activity-claude-code.py` (Windows status wrapper: `.ps1` next to it) | the `UserPromptSubmit`, `PostToolUse`, `Stop`, `StopFailure` and `SessionEnd` hooks (tokens); the statusLine, every refresh (quotas, context) | `~/.claude/projects/**/*.jsonl` (sessions and subagents) | `offsets.json` (byte offset per transcript), `status.json` (posted/pending status and recent contexts per target) | `lock`, `waiter.lock`, `status-state.lock`, `status-<target>.lock` |
-| `codex.py` | `~/.codex/ai-activity-codex.py` | the `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd` hooks; by hand or cron | `~/.codex/sessions`, `~/.codex/archived_sessions` (`CODEX_HOME`) | `codex.json` (byte offset and parser state per rollout) | `codex.lock`, `codex-waiter.lock` |
+| `codex.py` | `~/.codex/ai-activity-codex.py` | the `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd` hooks; by hand or cron | `~/.codex/sessions`, `~/.codex/archived_sessions` (`CODEX_HOME`) | `codex.json` (byte offset and parser state per rollout), `codex-retry.json` (wait after a failed upload, per target) | `codex.lock`, `codex-waiter.lock` |
 | `cursor.py` | `~/.cursor/hooks/ai-activity-cursor.py` (Windows: `ai-activity-cursor.ps1` next to it) | `afterAgentResponse` user hook; by hand or cron | stdin metrics, then `cursor.db` | `cursor.db` (metrics and one revision checkpoint per target; `--replay` resets the current target) | SQLite transactions, `cursor-db-init.lock`, `cursor.lock`, `cursor-waiter.lock` |
 | `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and on `session.idle`; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database, and the messages accepted in that millisecond) | `opencode.lock` |
 | `antigravity.py` | `~/.gemini/ai-activity-antigravity.py` (`GEMINI_CLI_HOME`) | the `PostInvocation` and `Stop` hooks; by hand or cron | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/*.db` (`GEMINI_CLI_HOME`); quotas from `agy`, opt-in | `antigravity.json` (per database checkpoints), `antigravity-quota.json` (quota probe throttle) | `antigravity.lock`, `antigravity-waiter.lock`, `antigravity-quota.lock` |

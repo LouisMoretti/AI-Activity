@@ -5,10 +5,10 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { test, describe, before, beforeEach, after } from "node:test";
+import { test, describe, before, beforeEach, after, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
-import { startServer, req, newDevice, asNewClient, isLocked, processesGone, PYTHON, tempHome, targetOffsets, recordingServer } from "./helpers.js";
+import { startServer, req, newDevice, asNewClient, isLocked, processesGone, PYTHON, tempHome, targetOffsets, collectorTarget, recordingServer } from "./helpers.js";
 
 const WINDOWS = process.platform === "win32";
 const README = fs.readFileSync(new URL("../README.md", import.meta.url), "utf8").replaceAll("\r\n", "\n");
@@ -95,6 +95,8 @@ describe("Codex collector (hooks from README.md)", () => {
   /** The offsets of the test server and key, and the whole file. */
   const state = () => targetOffsets(cacheFile(), srv.base, key) ?? {};
   const saved = () => fs.readFileSync(cacheFile(), "utf8");
+  /** As if the wait after a failed upload were over. */
+  const endBackoff = () => fs.rmSync(path.join(home, ".cache", "ai-activity", "codex-retry.json"));
 
   /**
    * Collectors run detached (setsid -f), so a hook's command returns before
@@ -226,7 +228,7 @@ describe("Codex collector (hooks from README.md)", () => {
     const before = await summary();
     const file = saved();
     fs.appendFileSync(current, response("resp_redirect", S1, usage(20, 0, 2), 6287));
-    let received = 0;
+    let received = 0, redirected = 0;
     const destination = http.createServer((request, response) => {
       if (request.url === "/api/ingest/codex" && request.headers.authorization === `Bearer ${key}`) received++;
       response.end("{}");
@@ -234,6 +236,7 @@ describe("Codex collector (hooks from README.md)", () => {
     await new Promise((resolve) => destination.listen(0, "127.0.0.1", resolve));
     let redirectStatus = 302;
     const source = http.createServer((request, response) => {
+      redirected++;
       response.writeHead(redirectStatus, { Location: `http://127.0.0.1:${destination.address().port}/api/ingest/codex` });
       response.end();
     });
@@ -243,6 +246,8 @@ describe("Codex collector (hooks from README.md)", () => {
       for (redirectStatus of [301, 302, 303, 307, 308]) {
         await run(hookCommand, env);
         await collectorsDone();
+        endBackoff();
+        assert.equal(redirected, [301, 302, 303, 307, 308].indexOf(redirectStatus) + 1, "each run posts once");
         assert.equal(received, 0, `${redirectStatus} must not forward the key`);
         assert.equal(saved(), file, `${redirectStatus} must not advance offsets`);
       }
@@ -283,6 +288,8 @@ describe("Codex collector (hooks from README.md)", () => {
     assert.equal(state()[rejected], undefined, "the rejected file is retried next run");
     assert.equal((await summary()).tokens - before.tokens, 42);
     fs.rmSync(rejected);
+    await collectorsDone();
+    endBackoff();
   });
 
   test("no prompt text is sent", () => {
@@ -482,11 +489,281 @@ describe("Codex collector (hooks from README.md)", () => {
     try {
       const whole = await everything(SCRIPT);
       const pieces = await everything(small);
-      assert.ok(whole.batches.length >= 2 && whole.batches.some((b) => b.messages.length));
+      assert.ok(whole.batches.length && whole.batches.some((b) => b.messages.length));
       assert.deepEqual(pieces, whole);
     } finally {
       install(srv.base);
       await rec.close();
     }
+  });
+});
+
+// Requests and failures (issue #338): foreground runs against a server that
+// answers what each test says, in a HOME of their own.
+describe("Codex collector uploads: batches and back-off", () => {
+  let server, base, home, posts, answer;
+  const OK = [200, { ok: true }]; // the server's answer also counts the snapshots, added below
+  let knowsSnapshots;
+  const sessions = () => path.join(home, ".codex", "sessions", "2026", "09", "20");
+  const cache = (name) => path.join(home, ".cache", "ai-activity", name);
+  const offsets = (key = "ak_one") => (fs.existsSync(cache("codex.json")) ? targetOffsets(cache("codex.json"), base, key) : null) ?? {};
+  const sentFiles = (key) => Object.keys(offsets(key)).filter((k) => k !== "fields").length;
+  const retry = (key = "ak_one", at = base) => (fs.existsSync(cache("codex-retry.json"))
+    ? JSON.parse(fs.readFileSync(cache("codex-retry.json"), "utf8")).targets[collectorTarget(at, key)] : undefined);
+  /** Changes this target's back-off entry, as time or a broken file would. */
+  const patchRetry = (over) => {
+    const file = JSON.parse(fs.readFileSync(cache("codex-retry.json"), "utf8"));
+    Object.assign(file.targets[collectorTarget(base, "ak_one")], over);
+    fs.writeFileSync(cache("codex-retry.json"), JSON.stringify(file));
+  };
+  /** The wait is over: the failure happened that long ago. */
+  const waited = () => patchRetry({ failed_at: NOW() - retry().delay - 1 });
+  /** A rollout of `n` responses, its limits at `five` percent. */
+  const rollout = (name, n, { five = 10, session = `s-${name}` } = {}) => {
+    const file = path.join(sessions(), `rollout-${name}.jsonl`);
+    fs.writeFileSync(file, line("session_meta", { id: session }) + "\n" +
+      Array.from({ length: n }, (_, i) => response(`resp_${name}_${i}`, session, usage(100 + i, 0, 5), 105 + i, five)).join(""));
+    return file;
+  };
+  const collect = ({ key = "ak_one", at = base } = {}) => new Promise((resolve) => {
+    const p = spawn(PYTHON, [path.join(home, "codex.py")], { windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
+      env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: "", AI_ACTIVITY_URL: at, AI_ACTIVITY_KEY: key } });
+    let stderr = "";
+    p.stderr.on("data", (d) => { stderr += d; });
+    p.on("close", (code) => resolve({ code, stderr }));
+  });
+  const ids = (list) => list.flatMap((p) => p.body.messages.map((m) => m.response_id));
+
+  before(async () => {
+    server = http.createServer(async (request, response) => {
+      const chunks = [];
+      for await (const c of request) chunks.push(c);
+      const raw = Buffer.concat(chunks);
+      posts.push({ bytes: raw.length, body: JSON.parse(raw) });
+      let [status, body, headers] = answer(posts.length);
+      const { snapshots } = posts.at(-1).body;
+      if (body.ok && snapshots && knowsSnapshots) body = { ...body, snapshots: snapshots.length };
+      response.writeHead(status, { "content-type": "application/json", ...headers });
+      response.end(JSON.stringify(body));
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    base = `http://127.0.0.1:${server.address().port}`;
+  });
+  after(() => new Promise((resolve) => server.close(resolve)));
+  beforeEach(() => {
+    home = tempHome("ai-activity-codex-uploads-");
+    fs.mkdirSync(sessions(), { recursive: true });
+    fs.writeFileSync(path.join(home, "codex.py"), SCRIPT);
+    posts = [];
+    answer = () => OK;
+    knowsSnapshots = true;
+  });
+  afterEach(() => fs.rmSync(home, { recursive: true, force: true }));
+
+  test("small rollouts share requests, each with its own limits and context", async () => {
+    for (let i = 0; i < 250; i++) rollout(String(i).padStart(3, "0"), 2, { five: i % 100 });
+    assert.equal((await collect()).code, 0);
+    assert.deepEqual(posts.map((p) => p.body.messages.length), [200, 200, 100], "at most 100 rollouts per request");
+    assert.equal(new Set(ids(posts)).size, 500);
+    assert.equal(ids(posts).length, 500, "each response once");
+    const snapshots = posts.flatMap(({ body }) => [...body.snapshots, body]);
+    assert.deepEqual(snapshots.map((s) => s.context.session_id), Array.from({ length: 250 }, (_, i) => `s-${String(i).padStart(3, "0")}`));
+    assert.deepEqual(snapshots.map((s) => s.rate_limits.primary.used_percent), Array.from({ length: 250 }, (_, i) => i % 100));
+    assert.ok(snapshots.every((s) => Number.isInteger(s.occurred_at)));
+    // Only metrics: no path or prompt, and nothing but the known fields.
+    assert.deepEqual(Object.keys(posts[0].body).sort(), ["collector", "context", "messages", "occurred_at", "rate_limits", "snapshots"]);
+    assert.deepEqual([...new Set(snapshots.flatMap((s) => Object.keys(s)))].sort(),
+      ["collector", "context", "messages", "occurred_at", "rate_limits", "snapshots"]);
+    assert.ok(!JSON.stringify(posts).includes("rollout-"));
+    posts = [];
+    assert.equal((await collect()).code, 0);
+    assert.equal(posts.length, 0, "nothing left to send");
+  });
+
+  test("a request holds at most 400 responses, and one rollout can span several", async () => {
+    rollout("a", 399);
+    rollout("b", 802);
+    rollout("c", 1);
+    assert.equal((await collect()).code, 0);
+    assert.deepEqual(posts.map((p) => p.body.messages.length), [400, 400, 400, 2]);
+    assert.equal(new Set(ids(posts)).size, 1202);
+    // Every request that holds some of a rollout has its context.
+    assert.deepEqual(posts.map(({ body }) => [...(body.snapshots ?? []), body].map((s) => s.context.session_id)),
+      [["s-a", "s-b"], ["s-b"], ["s-b"], ["s-b", "s-c"]]);
+  });
+
+  test("a request stays under the server's 256 KB, whatever the ids weigh", async () => {
+    for (let i = 0; i < 6; i++) rollout(`long${i}`, 60, { session: `s${i}-`.padEnd(2000, "x") });
+    assert.equal((await collect()).code, 0);
+    assert.ok(posts.length >= 3, `${posts.length} requests`);
+    assert.ok(posts.every((p) => p.bytes <= 256 * 1024), posts.map((p) => p.bytes).join());
+    assert.equal(new Set(ids(posts)).size, 360);
+    assert.equal(ids(posts).length, 360);
+  });
+
+  test("a partly accepted import keeps what was accepted and only that", async () => {
+    const files = ["a", "b", "c", "d"].map((n) => rollout(n, n === "c" ? 500 : 150));
+    // Request 1: a, b and the start of c. Request 2: the rest of c and a part of d.
+    answer = (n) => (n === 2 ? [429, { error: "slow down" }] : OK);
+    assert.equal((await collect()).code, 1);
+    assert.deepEqual(posts.map((p) => p.body.messages.length), [400, 400]);
+    assert.deepEqual(Object.keys(offsets()).filter((k) => k !== "fields").sort(), files.slice(0, 2), "c is not done: its end was refused");
+    assert.equal(offsets()[files[0]][0], fs.statSync(files[0]).size);
+    assert.equal(retry().failures, 1);
+    waited();
+    const accepted = ids(posts.slice(0, 1));
+    posts = [];
+    answer = () => OK;
+    assert.equal((await collect()).code, 0);
+    assert.equal(sentFiles(), 4);
+    assert.equal(new Set([...accepted, ...ids(posts)]).size, 950, "no response lost");
+    assert.ok(!ids(posts).some((id) => /_[ab]_/.test(id)), "accepted rollouts are not sent again");
+    assert.equal(retry(), undefined, "a success clears the back-off");
+  });
+
+  test("a server from before snapshots gets each rollout's context and limits on its own", async () => {
+    knowsSnapshots = false;
+    for (const n of ["a", "b", "c"]) rollout(n, 2);
+    // Refused half way: nothing counts as sent.
+    answer = (n) => (n === 3 ? [429, {}] : OK);
+    assert.equal((await collect()).code, 1);
+    assert.equal(sentFiles(), 0);
+    assert.equal(retry().failures, 1);
+    waited();
+    posts = [];
+    answer = () => OK;
+    assert.equal((await collect()).code, 0);
+    assert.deepEqual(posts.map((p) => p.body.messages.length), [6, 0, 0, 0]);
+    assert.deepEqual(posts.slice(1).map((p) => p.body.context.session_id), ["s-a", "s-b", "s-c"]);
+    assert.ok(posts.slice(1).every((p) => p.body.rate_limits && p.body.occurred_at && !p.body.snapshots));
+    assert.equal(sentFiles(), 3);
+    // One rollout with something new, the usual run: one request, as before.
+    fs.appendFileSync(path.join(sessions(), "rollout-a.jsonl"), response("resp_new", "s-a", usage(1, 0, 1), 900));
+    posts = [];
+    assert.equal((await collect()).code, 0);
+    assert.equal(posts.length, 1);
+  });
+
+  test("a rollout that cannot be read does not hold back the ones before it", async () => {
+    rollout("a", 1);
+    // Valid lines, a shape the parser does not expect.
+    fs.writeFileSync(path.join(sessions(), "rollout-b.jsonl"), line("event_msg", { type: "token_count", info: { total_token_usage: [1] } }) + "\n");
+    assert.equal((await collect()).code, 1);
+    assert.deepEqual(ids(posts), ["resp_a_0"]);
+    assert.equal(sentFiles(), 1);
+    assert.equal(retry(), undefined, "not an upload failure: no back-off");
+  });
+
+  test("429 without Retry-After: 30 s, doubled by each failure up to 15 minutes, cleared by a success", async () => {
+    rollout("a", 1);
+    answer = () => [429, { error: "slow down" }];
+    for (const [i, delay] of [30, 60, 120, 240, 480, 900, 900].entries()) {
+      const { code, stderr } = await collect();
+      assert.equal(code, 1);
+      assert.match(stderr, /429/);
+      assert.equal(posts.length, i + 1);
+      assert.deepEqual([retry().failures, retry().delay], [i + 1, delay]);
+      if (i === 0) {
+        // Waiting: no request, and no rollout or offsets read (a broken one would fail otherwise).
+        const next = await collect();
+        assert.equal(next.code, 1, "a run by hand is not skipped silently");
+        assert.match(next.stderr, /uploads wait \d+ more seconds after a failed one; delete .*codex-retry\.json to retry now/);
+        assert.equal(posts.length, 1);
+        assert.deepEqual([retry().failures, retry().delay], [1, 30], "waiting is not another failure");
+      }
+      waited();
+    }
+    assert.equal(sentFiles(), 0);
+    answer = () => OK;
+    assert.equal((await collect()).code, 0);
+    assert.equal(sentFiles(), 1);
+    assert.equal(retry(), undefined);
+    // The next failure starts from 30 s again.
+    fs.appendFileSync(path.join(sessions(), "rollout-a.jsonl"), response("resp_more", "s-a", usage(1, 0, 1), 900));
+    answer = () => [503, {}];
+    assert.equal((await collect()).code, 1);
+    assert.deepEqual([retry().failures, retry().delay], [1, 30]);
+  });
+
+  test("Retry-After counts when it is valid and longer, in seconds or as a date", async () => {
+    rollout("a", 1);
+    const delayFor = async (status, value) => {
+      fs.rmSync(cache("codex-retry.json"), { force: true });
+      answer = () => [status, {}, { "retry-after": value }];
+      assert.equal((await collect()).code, 1);
+      return retry().delay;
+    };
+    assert.equal(await delayFor(429, "120"), 120);
+    assert.equal(await delayFor(503, "2000"), 2000, "longer than the 15 minutes too");
+    assert.equal(await delayFor(429, "5"), 30, "shorter: the back-off's own delay");
+    assert.equal(await delayFor(429, "9".repeat(5000)), 86400, "at most a day");
+    for (const bad of ["soon", "-50", "1e3", "Wed, 99 Foo 2026"]) assert.equal(await delayFor(429, bad), 30, bad);
+    const date = await delayFor(503, new Date(Date.now() + 600_000).toUTCString());
+    assert.ok(date > 560 && date <= 600, String(date));
+    assert.equal(await delayFor(503, new Date(Date.now() - 600_000).toUTCString()), 30, "a date in the past");
+  });
+
+  test("503 and a refused connection wait too, per server and key, and recover", async () => {
+    rollout("a", 3);
+    answer = () => [503, {}];
+    assert.equal((await collect()).code, 1);
+    assert.equal(retry().delay, 30);
+    answer = () => OK;
+    // Another key (or server) is another target: it does not wait.
+    assert.equal((await collect({ key: "ak_two" })).code, 0);
+    assert.equal(sentFiles("ak_two"), 1);
+    assert.equal(retry().failures, 1, "its success leaves the first target waiting");
+    const dead = await new Promise((resolve) => {
+      const s = http.createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => resolve(`http://127.0.0.1:${port}`)); });
+    });
+    assert.equal((await collect({ at: dead })).code, 1);
+    assert.equal(retry("ak_one", dead).delay, 30);
+    assert.match((await collect({ at: dead })).stderr, /uploads wait/);
+    assert.ok(!fs.readFileSync(cache("codex-retry.json"), "utf8").includes("ak_"), "never the key");
+    waited();
+    posts = [];
+    assert.equal((await collect()).code, 0);
+    assert.deepEqual(ids(posts), ["resp_a_0", "resp_a_1", "resp_a_2"]);
+    assert.equal(retry(), undefined);
+  });
+
+  test("an answer that is not the server's does not count as accepted", async () => {
+    rollout("a", 1);
+    answer = () => [200, "<html>sign in to this network</html>"];
+    assert.equal((await collect()).code, 1);
+    assert.equal(sentFiles(), 0);
+    assert.equal(retry().delay, 30);
+  });
+
+  test("a damaged back-off file or a clock that moved back never holds uploads up", async () => {
+    const file = rollout("a", 1);
+    answer = () => [503, {}];
+    assert.equal((await collect()).code, 1);
+    answer = () => OK;
+    const entry = retry();
+    const write = (target) => fs.writeFileSync(cache("codex-retry.json"), JSON.stringify({ targets: { [collectorTarget(base, "ak_one")]: target } }));
+    const cases = {
+      "failed in the future": () => write({ ...entry, failed_at: NOW() + 3600 }),
+      "endless delay": () => write({ ...entry, delay: 1e12 }),
+      "wrong types": () => write({ failures: "x", failed_at: "now", delay: true }),
+      "not an entry": () => write([1]),
+      "not JSON": () => fs.writeFileSync(cache("codex-retry.json"), "{\"targets\": "),
+      "not text": () => fs.writeFileSync(cache("codex-retry.json"), Buffer.from([0xff, 0xfe, 0x80])),
+      "another shape": () => fs.writeFileSync(cache("codex-retry.json"), "[]"),
+    };
+    let n = 0;
+    for (const [name, damage] of Object.entries(cases)) {
+      damage();
+      fs.appendFileSync(file, response(`resp_case_${++n}`, "s-a", usage(1, 0, 1), 1000 + n));
+      posts = [];
+      assert.deepEqual(await collect(), { code: 0, stderr: "" }, name);
+      assert.ok(ids(posts).includes(`resp_case_${n}`), name);
+    }
+    // A failure on top of a damaged count starts over at 30 s.
+    write({ failures: 1e9, failed_at: 0, delay: 30 });
+    fs.appendFileSync(file, response("resp_last", "s-a", usage(1, 0, 1), 2000));
+    answer = () => [503, {}];
+    assert.equal((await collect()).code, 1);
+    assert.deepEqual([retry().failures, retry().delay], [1, 30]);
   });
 });
