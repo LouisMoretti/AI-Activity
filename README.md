@@ -283,11 +283,21 @@ exit:
   sessions. It also replaces the rows the old snapshot collector sent for
   those sessions, which counted most API calls twice.
 - How far each file was sent is kept in `~/.cache/ai-activity/offsets.json`,
-  per server and device key, and only moves forward once the server
-  accepted everything, so nothing is lost while the server is down: the
-  next run sends the backlog. A new server or key starts from nothing,
+  per server and device key, and only moves forward past what the server
+  accepted (saved after each batch of 400 messages), so nothing is lost
+  while the server is down: the next run sends the backlog, and one cut
+  short resumes after its last accepted batch. Transcripts are read line
+  by line, so a long session does not take its size in memory. A new server or key starts from nothing,
   so its first run sends the whole history. Delete that file to send
   everything again (safe: the server stores each message id once).
+- After a refused or failed upload, the hooks leave that server alone for
+  30 seconds, twice as long after each further failure up to 15 minutes, or
+  for its `Retry-After` when that is longer (up to a day), without reading
+  the transcripts; the first success ends it. A run by hand in that time
+  exits 1 and says when the next one may go
+  (`~/.cache/ai-activity/claude-code-retry.json`: delete it to retry now).
+  Deleting `offsets.json` to send everything again ends the wait too. The
+  status line's own uploads do not wait.
 - The server stores each message id once. Claude Code sometimes writes a
   partial entry (a few output tokens) before the final one; the final
   counts replace it.
@@ -908,9 +918,9 @@ Each tool has one Python script in `collectors/`. They share the same design:
   sent is kept under `~/.cache/ai-activity/` (JSON offsets/checkpoints, or
   Cursor's SQLite journal), saved after the server accepted it. Codex saves
   each accepted file as it goes and when a run ends (including a failure or
-  timeout); Cursor and OpenCode save after each accepted batch; Antigravity
-  saves accepted responses when a pass ends (including a failed pass);
-  Claude Code saves once all of a run's uploads were accepted. While the
+  timeout); Claude Code, Cursor and OpenCode save after each accepted batch;
+  Antigravity saves accepted responses when a pass ends (including a failed
+  pass). While the
   server is down unaccepted work stays queued: the next run sends the
   backlog with its original times. Delete JSON progress, or run Cursor with
   `--replay`, to resend history; the server stores each message once, and
@@ -969,7 +979,7 @@ Each tool has one Python script in `collectors/`. They share the same design:
 
 | Script | Copy to | Run by | Reads | Progress file | Locks |
 | --- | --- | --- | --- | --- | --- |
-| `claude-code.py` | `~/.claude/ai-activity-claude-code.py` (Windows status wrapper: `.ps1` next to it) | the `UserPromptSubmit`, `PostToolUse`, `Stop`, `StopFailure` and `SessionEnd` hooks (tokens); the statusLine, every refresh (quotas, context) | `~/.claude/projects/**/*.jsonl` (sessions and subagents) | `offsets.json` (byte offset per transcript), `status.json` (posted/pending status and recent contexts per target) | `lock`, `waiter.lock`, `status-state.lock`, `status-<target>.lock` |
+| `claude-code.py` | `~/.claude/ai-activity-claude-code.py` (Windows status wrapper: `.ps1` next to it) | the `UserPromptSubmit`, `PostToolUse`, `Stop`, `StopFailure` and `SessionEnd` hooks (tokens); the statusLine, every refresh (quotas, context) | `~/.claude/projects/**/*.jsonl` (sessions and subagents) | `offsets.json` (byte offset per transcript), `claude-code-retry.json` (the wait after a failed upload, per target), `status.json` (posted/pending status and recent contexts per target) | `lock`, `waiter.lock`, `status-state.lock`, `status-<target>.lock` |
 | `codex.py` | `~/.codex/ai-activity-codex.py` | the `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd` hooks; by hand or cron | `~/.codex/sessions`, `~/.codex/archived_sessions` (`CODEX_HOME`) | `codex.json` (byte offset and parser state per rollout) | `codex.lock`, `codex-waiter.lock` |
 | `cursor.py` | `~/.cursor/hooks/ai-activity-cursor.py` (Windows: `ai-activity-cursor.ps1` next to it) | `afterAgentResponse` user hook; by hand or cron | stdin metrics, then `cursor.db` | `cursor.db` (metrics and one revision checkpoint per target; `--replay` resets the current target) | SQLite transactions, `cursor-db-init.lock`, `cursor.lock`, `cursor-waiter.lock` |
 | `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and on `session.idle`; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database, and the messages accepted in that millisecond; the back-off after a failed upload) | `opencode.lock` |
@@ -1017,9 +1027,9 @@ How each one is started:
 
 Claude Code, Codex, Cursor and OpenCode runs give up after 15 minutes
 (Antigravity runs have no time limit). Progress already recorded is kept:
-Codex saves each accepted file as it goes and at exit, Cursor and OpenCode
-after each accepted batch, Antigravity each accepted response when its pass
-ends, and Claude Code once all of a run's uploads were accepted. The
+Codex saves each accepted file as it goes and at exit, Claude Code, Cursor
+and OpenCode after each accepted batch, and Antigravity each accepted
+response when its pass ends. The
 payloads each script sends are described in [the ingestion reference](docs/ingestion.md).
 
 ## Collector CI

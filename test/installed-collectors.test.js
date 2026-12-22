@@ -224,6 +224,8 @@ test("installed Claude Code Stop hook uploads one message and replays nothing", 
     assert.ok(await waitFor(() => f.wire.captured.length === 1, f.wire.errors));
     assert.ok(await processesGone(f.home));
     assert.equal((await f.summary()).events, 0, "failed upload did not advance progress");
+    // The next hook waits after a failure (test/claude-code-uploads.test.js): as if that time had passed.
+    fs.rmSync(path.join(f.home, ".cache", "ai-activity", "claude-code-retry.json"));
     assert.equal((await run(command, f.env, "{}", "cmd")).code, 0);
     assert.ok(await waitFor(async () => (await f.summary()).events === 1, f.wire.errors), "upload absent");
     assert.ok(await processesGone(f.home));

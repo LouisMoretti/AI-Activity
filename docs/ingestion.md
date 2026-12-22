@@ -16,10 +16,9 @@ machine: a Claude Code import never holds up Codex), all `429` with
 - 300 requests, refill 5/s: batches that write rows, and posts with only
   quotas / context.
 - 3,000 replays, refill 50/s: batches whose messages were all stored
-  already (the request is given back and charged here instead). The
-  collectors resend their whole backlog after any refusal (the Claude Code
-  one only saves its offsets once a run is fully accepted), so replays
-  need this much larger budget.
+  already (the request is given back and charged here instead). A
+  collector whose progress was reset, or that got a new key, resends its
+  whole history, so replays need this much larger budget.
 - 100,000 rows written (stored or updated), refill 100/s. A batch is charged
   what it wrote, after the fact, so it can push the device into debt;
   while in debt, a batch that would write rows is rolled back (`429`) but
