@@ -637,13 +637,16 @@ What it does:
   once accepted, and a conversation's stamp and digests only once all of its
   responses were, so a refusal midway loses nothing and the next run sends
   only the rest.
-- A busy (locked) database fails the run and is read again next time. Any
+- A busy (locked) database fails the run and is read again next time. A run
+  waits at most 5 seconds in all for busy databases, however many there are;
+  after that it only skips those still locked. Any
   other unreadable or unsupported database (not SQLite, another layout, a
   WAL database whose `-shm` file cannot be created) is skipped with a
   warning until its stamp changes.
 - Unconfigured URL/key placeholders exit before reading history. The first
   HTTP/network failure on a usage upload stops the pass, including quota
-  probing. HTTP 429/503 honor `Retry-After` (seconds or HTTP date; bounded
+  probing. A request fails after 30 seconds without progress, and after 60
+  seconds in all, even if the server keeps answering a byte at a time. HTTP 429/503 honor `Retry-After` (seconds or HTTP date; bounded
   to one day, with a one-minute fallback). Device keys are never forwarded
   through redirects.
 - A generation without its own timestamp takes its step's, streamed from
@@ -1013,10 +1016,13 @@ How each one is started:
   `--hook-worker` (internal), which waits two seconds after acquiring the
   collection lock for Antigravity to write its metadata and allows one
   active worker plus one waiter. A launch failure writes stderr and the
-  hook still answers JSON and exits 0. Antigravity runs have no time limit.
+  hook still answers JSON and exits 0. Antigravity runs have no time limit
+  for reading a large history; each upload (60 seconds) and the wait for
+  busy databases (5 seconds per run) do.
 
 Claude Code, Codex, Cursor and OpenCode runs give up after 15 minutes
-(Antigravity runs have no time limit). Progress already recorded is kept:
+(Antigravity runs have no overall limit, only one per upload and one on
+waiting for busy databases). Progress already recorded is kept:
 Codex saves each accepted file as it goes and at exit, Cursor and OpenCode
 after each accepted batch, Antigravity each accepted response when its pass
 ends, and Claude Code once all of a run's uploads were accepted. The

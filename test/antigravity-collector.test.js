@@ -9,6 +9,7 @@ import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import http from "node:http";
+import net from "node:net";
 import { createHash } from "node:crypto";
 import { startServer, req, newDevice, isLocked, collectorTarget, targetOffsets } from "./helpers.js";
 
@@ -1256,6 +1257,76 @@ test("a source that fails unexpectedly does not hold back the pending rows of th
     assert.equal((await f.collect(setup)).code, 1); assert.equal(f.batches.length, 1, "and they are recorded");
     assert.equal((await f.collect()).code, 0); assert.equal(f.accepted.size, 2);
   } finally { await f.close(); }
+});
+
+test("an answer sent a byte at a time fails at the total deadline; the next run sends the backlog", async () => {
+  const f = await scanFixture();
+  const timers = [];
+  const drip = (response) => timers.push(setInterval(() => response.write(" "), 50));
+  const servers = [
+    // The body, the headers and an error answer (read for its update hint), each one never ending.
+    http.createServer((request, response) => { request.resume(); response.writeHead(200, { "content-length": "1000000" }); drip(response); }),
+    net.createServer((socket) => { socket.on("error", () => {}); socket.write("HTTP/1.1 200 OK\r\nX-Drip: "); timers.push(setInterval(() => socket.write("x"), 50)); }),
+    http.createServer((request, response) => { request.resume(); response.writeHead(426, { "content-length": "60000" }); drip(response); }),
+  ];
+  try {
+    f.add("drip", [generation("one")]);
+    for (const server of servers) {
+      await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+      const setup = `m.SERVER = 'http://127.0.0.1:${server.address().port}'\nm.UPLOAD_DEADLINE = 1.5\n`;
+      const started = Date.now();
+      const result = await f.collect(setup);
+      assert.equal(result.code, 1); assert.match(result.err, /TimeoutError: no complete answer/);
+      assert.ok(Date.now() - started < 20000, "well before the 30 s socket timeout");
+    }
+    assert.equal((await f.collect()).code, 0);
+    assert.deepEqual([...f.accepted.keys()], ["drip:one"]);
+  } finally {
+    timers.forEach(clearInterval);
+    for (const server of servers) { server.closeAllConnections?.(); server.close(); }
+    await f.close();
+  }
+});
+
+test("locked databases share one waiting budget; the others are still collected", async () => {
+  const f = await scanFixture();
+  const holders = [];
+  try {
+    for (const name of ["a", "b", "c", "d", "e"]) f.add(name, [generation(name)]);
+    for (const name of ["a", "b", "c", "d"]) {
+      const db = new Database(path.join(f.dir, name + ".db")); db.exec("BEGIN EXCLUSIVE"); holders.push(db);
+    }
+    // Reports how long the pass waited for locks, whatever the machine's load.
+    const setup = "import atexit, sys\nm.BUSY_WAIT = 1\nwaited = [0]\nbegin = m.begin\n" +
+      "def timed(*args):\n t = time.monotonic()\n try: return begin(*args)\n finally: waited[0] += time.monotonic() - t\n" +
+      "m.begin = timed\natexit.register(lambda: print('waited', waited[0], file=sys.stderr))\n";
+    const r = await f.collect(setup);
+    assert.equal(r.code, 1);
+    assert.equal(r.err.match(/busy; retry on next run/g).length, 4);
+    const waited = Number(r.err.match(/waited ([\d.]+)/)[1]);
+    assert.ok(waited >= 0.8 && waited < 2.5, `${waited} s for four locked databases, 1 s budget`);
+    assert.deepEqual([...f.accepted.keys()], ["e:e"]);
+    for (const db of holders.splice(0)) db.close();
+    assert.equal((await f.collect()).code, 0);
+    assert.deepEqual([...f.accepted.keys()].sort(), ["a:a", "b:b", "c:c", "d:d", "e:e"]);
+  } finally { for (const db of holders) db.close(); await f.close(); }
+});
+
+test("a database released within the budget is read in the same pass", async () => {
+  const f = await scanFixture();
+  let holder;
+  try {
+    f.add("brief", [generation("brief")]);
+    holder = new Database(path.join(f.dir, "brief.db")); holder.exec("BEGIN EXCLUSIVE");
+    const flag = path.join(f.home, "waiting");
+    const setup = `begin = m.begin\ndef announced(*args):\n open(${JSON.stringify(flag)}, 'w').close()\n return begin(*args)\nm.begin = announced\nm.BUSY_WAIT = 30\n`;
+    const pass = f.collect(setup);
+    for (let i = 0; i < 300 && !fs.existsSync(flag); i++) await new Promise(resolve => setTimeout(resolve, 50));
+    await new Promise(resolve => setTimeout(resolve, 300));
+    holder.close(); holder = null;
+    assert.equal((await pass).code, 0);
+    assert.deepEqual([...f.accepted.keys()], ["brief:brief"]);
+  } finally { holder?.close(); await f.close(); }
 });
 
 test("malformed checkpoints start over instead of failing every run", async () => {

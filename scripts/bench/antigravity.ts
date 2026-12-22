@@ -42,8 +42,9 @@
 //     exits, locks free
 //   unavailable server: <= 1 request per run, <= 2 x worker CPU, exit 1,
 //     nothing saved without progress; 429/503: no request while deferred
-//   stuck server: a run ends within the 30 s socket timeout (not met by a
-//     server that answers one byte every few seconds, see the report)
+//   stuck server: a run ends within the 30 s socket timeout, or 60 s with a
+//     server that answers one byte every few seconds (issue #349)
+//   busy databases: <= 5 s of waiting per pass, however many are locked
 //   quota probe: <= 150 ms of CPU more than the same run without it, at most
 //     one probe a minute (five after a failure), never holds the collection lock
 //
@@ -711,7 +712,7 @@ async function main() {
       proxy.mode = { kind: "hang" };
       add("server accepts but never answers", await repeat(3, () => run(makeHome("f-hang", d, url), [], { timeout: 120 })), "n = 3: 30 s socket timeout, then exit 1");
       proxy.mode = { kind: "trickle", everyMs: 10000 };
-      add("server answers one byte every 10 s", await repeat(1, () => run(makeHome("f-trickle", d, url), [], { timeout: 100 })), "n = 1, killed by the harness at 100 s");
+      add("server answers one byte every 10 s", await repeat(1, () => run(makeHome("f-trickle", d, url), [], { timeout: 100 })), "n = 1: 60 s deadline, then exit 1 (before v7: killed by the harness at 100 s)");
       proxy.mode = { kind: "ack" };
     }
     table([...HEAD, "note"], rowsOut);
@@ -747,7 +748,7 @@ async function main() {
     out("## Busy conversation databases");
     out();
     const rowsOut: string[][] = [];
-    // A rollout journal database held in an exclusive write transaction blocks readers (timeout 5 s).
+    // A rollout journal database held in an exclusive write transaction blocks readers (5 s of waiting per pass).
     {
       const d = cloneDataset(ds.s(), "busy-clone");
       const holders: Database.Database[] = [];

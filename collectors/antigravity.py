@@ -75,6 +75,7 @@ import shutil
 import sqlite3
 import time
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -321,7 +322,30 @@ def load_digests(value):
     return frozenset(raw[i:i + DIGEST] for i in range(0, len(raw), DIGEST)) if len(raw) % DIGEST == 0 else frozenset()
 
 
-def read_database(path, known=frozenset()):
+BUSY_WAIT = 5  # seconds one pass spends waiting for busy databases, all together
+
+
+def begin(db, budget):
+    """Open the read snapshot. A database locked by a writer is waited for,
+    but only for what is left of the pass's budget; once it is spent, a busy
+    database fails at once. Only the waiting counts, never the reading."""
+    first = "SELECT 1 FROM sqlite_master LIMIT 1"  # BEGIN alone takes no lock
+    db.execute("BEGIN")
+    try:
+        db.execute(first).fetchone()
+        return
+    except sqlite3.OperationalError as error:
+        if not transient(error) or budget["busy"] <= 0:
+            raise
+    started = time.monotonic()
+    try:
+        db.execute("PRAGMA busy_timeout = %d" % max(1, int(budget["busy"] * 1000)))
+        db.execute(first).fetchone()
+    finally:
+        budget["busy"] -= time.monotonic() - started
+
+
+def read_database(path, known=frozenset(), budget=None):
     """Read the generations of one conversation from a consistent snapshot.
 
     `known` holds the digests of rows an earlier pass settled: these are not
@@ -334,10 +358,10 @@ def read_database(path, known=frozenset()):
     accepted, it has no usage, or it can never be read. A row without a date
     is not: its step may still come.
     """
-    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0)
     try:
         db.execute("PRAGMA query_only = ON")
-        db.execute("BEGIN")
+        begin(db, budget or {"busy": BUSY_WAIT})
         if not schema(db, "gen_metadata", ("idx", "data")):
             return [], 0, []
         rows, skipped, uses = [], 0, {}
@@ -711,21 +735,59 @@ MAX_BATCH_ROWS = 1000
 MAX_BATCH_BYTES = 200 * 1024
 
 
+SOCKET_TIMEOUT = 30  # seconds without any progress on the connection
+UPLOAD_DEADLINE = 60  # seconds for one whole request, name lookup to last byte
+
+
+def post(request):
+    """Send one request within UPLOAD_DEADLINE. Returns the body, the HTTP
+    error answer (or None) and, for a 426, that answer's body.
+
+    The socket timeout restarts at every byte received and does not cover the
+    name lookup, so a server answering a byte at a time could hold the
+    collection lock for ever. The exchange runs in a thread that is given up
+    at the deadline: that ends the pass, and the process with it. Should the
+    server accept the request after all, the next run's replay changes nothing.
+    """
+    done = {}
+
+    def exchange():
+        try:
+            try:
+                with opener().open(request, timeout=SOCKET_TIMEOUT) as response:
+                    done["answer"] = response.read(MAX_BLOB + 1), None, b""
+            except urllib.error.HTTPError as error:
+                hint = b""
+                try:
+                    if error.code == 426:
+                        with contextlib.suppress(OSError):
+                            hint = error.read(1 << 16)
+                finally:
+                    error.close()
+                done["answer"] = b"", error, hint
+        except Exception as error:
+            done["failure"] = error
+
+    thread = threading.Thread(target=exchange, daemon=True)
+    thread.start()
+    thread.join(UPLOAD_DEADLINE)
+    if "failure" in done:
+        raise done["failure"]
+    if "answer" not in done:
+        raise TimeoutError("no complete answer within %d seconds" % UPLOAD_DEADLINE)
+    return done["answer"]
+
+
 def upload(payload, state, retry_key):
     """POST one batch; HTTP 429/503 store the server's Retry-After in state[retry_key]."""
     request = urllib.request.Request(SERVER.rstrip("/") + "/api/ingest/antigravity",
         data=json.dumps(dict(payload, collector=COLLECTOR)).encode(),
         headers={"Authorization": "Bearer " + KEY, "Content-Type": "application/json"})
-    try:
-        with opener().open(request, timeout=30) as response:
-            result = json.loads(response.read(MAX_BLOB + 1))
-    except urllib.error.HTTPError as error:
+    body, error, hint = post(request)
+    if error is not None:
         if error.code == 426:  # too old for this server: nothing is accepted until updated
-            try:
-                report_update(json.loads(error.read(1 << 16)))
-            except ValueError:
-                pass
-        error.close()
+            with contextlib.suppress(ValueError):
+                report_update(json.loads(hint))
         if error.code in (429, 503):
             header = str(error.headers.get("Retry-After", "")).strip()
             try:
@@ -736,7 +798,8 @@ def upload(payload, state, retry_key):
             except (ValueError, TypeError, OverflowError):
                 delay = 60
             state[retry_key] = int(time.time() + min(86400, max(1, delay)))
-        raise
+        raise error
+    result = json.loads(body)
     if not isinstance(result, dict) or result.get("ok") is not True \
             or result.get("messages") != len(payload["messages"]):
         raise ValueError("server did not accept every metadata entry")
@@ -834,6 +897,7 @@ def collect_tokens(state_path):
                               and all(type(n) is int for n in files[name]["sent"].values())}
     failed = False
     uploads = Uploads(state)
+    budget = {"busy": BUSY_WAIT}
 
     def scan():
         nonlocal failed
@@ -847,7 +911,7 @@ def collect_tokens(state_path):
                 continue
             known = load_digests(entry.get("rows")) if current else frozenset()
             try:
-                entries, skipped, settled = read_database(path, known)
+                entries, skipped, settled = read_database(path, known, budget)
             except (sqlite3.DatabaseError, ValueError, UnicodeError) as error:
                 if transient(error):
                     print("ai-activity antigravity: conversation database busy; retry on next run",

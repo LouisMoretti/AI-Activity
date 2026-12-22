@@ -184,7 +184,14 @@
   is built once per process (it loads the CA certificates). The worker holds
   `antigravity-waiter.lock` until it has `antigravity.lock` (one active, one
   waiting), then waits two seconds for the metadata to land. Run without
-  flags it collects in the foreground (no time limit, exit 1 on failure).
+  flags it collects in the foreground (exit 1 on failure). Reading a large
+  history has no time limit, on purpose; what does not depend on its size
+  has one, since a pass holds `antigravity.lock` (issue #349). An upload has
+  60 s in all (`post`: the exchange runs in a daemon thread given up at the
+  deadline, which also covers the name lookup and a drip-fed answer, on every
+  OS) besides the 30 s socket timeout. Busy databases have 5 s per pass
+  together (`begin`: only time spent waiting for a lock counts); after that a
+  locked one fails at once, the others are still read, and the run exits 1.
   Checkpoints are `~/.cache/ai-activity/antigravity.json` (per target and
   conversation database, saved when a pass ends, even a failed one, and not
   rewritten when nothing changed). A database whose `stamp` changed is read
