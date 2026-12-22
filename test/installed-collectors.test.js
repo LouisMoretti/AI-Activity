@@ -224,6 +224,8 @@ test("installed Claude Code Stop hook uploads one message and replays nothing", 
     assert.ok(await waitFor(() => f.wire.captured.length === 1, f.wire.errors));
     assert.ok(await processesGone(f.home));
     assert.equal((await f.summary()).events, 0, "failed upload did not advance progress");
+    // The next hook waits after a failure (test/claude-code-uploads.test.js): as if that time had passed.
+    fs.rmSync(path.join(f.home, ".cache", "ai-activity", "claude-code-retry.json"));
     assert.equal((await run(command, f.env, "{}", "cmd")).code, 0);
     assert.ok(await waitFor(async () => (await f.summary()).events === 1, f.wire.errors), "upload absent");
     assert.ok(await processesGone(f.home));
@@ -321,6 +323,18 @@ test("installed OpenCode plugin uploads its SQLite message once", async () => {
     assert.ok(await waitFor(() => f.wire.captured.length === 1, f.wire.errors));
     assert.ok(await processesGone(f.home));
     assert.equal((await f.summary()).events, 0);
+    // The refusal starts a back-off: an idle session during it sends nothing.
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses_installed" } } });
+    assert.ok(await processesGone(f.home));
+    assert.equal(f.wire.captured.length, 1);
+    // As if it had passed: the next one sends the backlog.
+    const statePath = path.join(f.home, ".cache", "ai-activity", "opencode.json");
+    const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    for (const { retry } of Object.values(state.targets)) {
+      retry.failed_at -= 3600;
+      retry.retry_at -= 3600;
+    }
+    fs.writeFileSync(statePath, JSON.stringify(state));
     await hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses_installed" } } });
     assert.ok(await waitFor(async () => (await f.summary()).events === 1, f.wire.errors));
     assert.ok(await processesGone(f.home));

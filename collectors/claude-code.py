@@ -17,12 +17,15 @@ the upload (Linux, macOS, Windows):
 --worker alone collects the tokens in the foreground (errors on stderr).
 
 How far each file was sent is kept in ~/.cache/ai-activity/offsets.json, per
-server and device key (a new one gets the whole history). The offsets of a
-run are saved once, after the server accepted every batch of that run, never
-per batch or per file: nothing is lost while the server is down or refuses,
-but a run cut short (a refusal, the 15-minute limit, a crash) sends its whole
-pass again next time (the server stores each message id once). Delete that
-file to send everything again.
+server and device key (a new one gets the whole history). After a refused or
+failed upload, a token run stops before it reads the transcripts, for 30
+seconds, twice as long after each further failure up to 15 minutes, or for
+the server's Retry-After when that is longer (claude-code-retry.json, there
+too; a run by hand says so on stderr). The offsets are
+saved after each batch the server accepted, up to the first message it does
+not have yet: nothing is lost while the server is down or refuses, and a run
+cut short (a refusal, the 15-minute limit, a crash) resumes after its last
+accepted batch. Delete that file to send everything again.
 """
 import os
 import subprocess
@@ -72,7 +75,9 @@ import datetime
 import errno
 import glob
 import hashlib
+import itertools
 import json
+import marshal
 import signal
 import threading
 import time
@@ -85,7 +90,7 @@ else:
 
 # Bump on every change to this file, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 5
+VERSION = 6
 COLLECTOR = {"name": "claude-code", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
@@ -100,6 +105,8 @@ PRICING = ("speed", "service_tier", "inference_geo")
 # Bump when messages carry new fields: each target's history is sent once
 # more, so the server fills them in on the messages it already has.
 FIELDS = 2
+RETRY_FIRST, RETRY_MAX = 30, 900  # seconds without uploads after a failure: doubled each time
+RETRY_AFTER_MAX = 86400  # the longest Retry-After followed
 
 
 def objects(line):
@@ -135,16 +142,30 @@ def utc_offset(ts):
     return time.localtime(ts).tm_gmtoff // 60
 
 
-def read(path, offset):
-    """Messages of one transcript from that offset, and the offset after its last complete line."""
+def lines(path, offset):
+    """The complete lines of a file from that offset, one at a time in memory."""
     with open(path, "rb") as f:
         f.seek(offset)
-        data = f.read()
-    end = data.rfind(b"\n") + 1  # never read a line still being written
+        for line in f:
+            if not line.endswith(b"\n"):
+                return  # still being written: read again once complete
+            yield line
+
+
+def read(path, offset, best, marks):
+    """Adds one transcript's messages from that offset to best and marks.
+
+    best is {message id: (rank, session id, marshalled entry)}, one entry per id
+    across all files, in the order the ids were first seen: that is the
+    order they are sent in. They stay in memory until the last batch, as
+    bytes because those take a fraction of what the objects do. marks is
+    [(count, path, offset)]: once the first `count` ids of best are
+    accepted, everything this file holds before that offset was sent."""
     main_file = os.path.basename(path)[:-len(".jsonl")]
-    found = []
-    for line in data[:end].decode("utf-8", "replace").split("\n"):
-        for o in objects(line):
+    end = offset
+    for line in lines(path, offset):
+        start, end = end, end + len(line)
+        for o in objects(line[:-1].decode("utf-8", "replace")):
             if not isinstance(o, dict) or o.get("type") != "assistant":
                 continue
             m, t = o.get("message"), when(o.get("timestamp"))
@@ -160,7 +181,15 @@ def read(path, offset):
             # A message seen again with more output tokens is its final entry;
             # at a tie, the session's own file wins over a subagent's.
             rank = (u.get("output_tokens") or 0, main_file == o.get("sessionId"))
-            found.append((m["id"], rank, {
+            if m["id"] not in best:
+                # A new batch starts here: when the ones before it are
+                # accepted, this file can be resumed at this line. What it
+                # holds further down about their ids is read again then.
+                if best and len(best) % BATCH == 0:
+                    marks.append((len(best), path, start))
+            elif rank < best[m["id"]][0]:
+                continue
+            best[m["id"]] = (rank, sys.intern(str(o.get("sessionId"))), marshal.dumps({
                 "message_id": m["id"],
                 "session_id": o.get("sessionId"),
                 "model": m.get("model"),
@@ -169,7 +198,7 @@ def read(path, offset):
                 "usage": usage,
                 **{k: u[k] for k in PRICING if isinstance(u.get(k), str)},
             }))
-    return found, offset + end
+    marks.append((len(best), path, end))
 
 
 def post(body):
@@ -352,47 +381,152 @@ def collect():
             unlock(waiter)
 
 
+def load_retries():
+    """What each target's back-off is ({} when missing or broken), this one's last."""
+    try:
+        with open(os.path.join(CACHE, "claude-code-retry.json"), encoding="utf-8", errors="replace") as f:
+            targets = first_dict(f.read()).get("targets")
+    except (OSError, RecursionError):
+        targets = None
+    targets = {k: v for k, v in targets.items() if isinstance(v, dict)} if isinstance(targets, dict) else {}
+    fp = target()
+    targets[fp] = targets.pop(fp, {})
+    return targets, targets[fp]
+
+
+def save_retries(targets):
+    path = os.path.join(CACHE, "claude-code-retry.json")
+    with contextlib.suppress(OSError):  # the upload's own error matters more
+        with open(path + ".tmp", "w") as out:
+            json.dump({"targets": dict(list(targets.items())[-KEPT_TARGETS:])}, out)
+        os.replace(path + ".tmp", path)
+
+
+def deferred():
+    """Seconds left before this target may be tried again, or 0.
+
+    A broken entry, or one from a clock that has since moved back, holds
+    nothing back. Neither does one whose offsets were deleted since: the
+    user asked for everything to be sent again."""
+    retry = load_retries()[1]
+    at, delay = retry.get("at"), retry.get("delay")
+    if type(at) not in (int, float) or type(delay) not in (int, float) or not 0 < delay <= RETRY_AFTER_MAX:
+        return 0
+    if retry.get("offsets") and not os.path.exists(os.path.join(CACHE, "offsets.json")):
+        return 0
+    elapsed = time.time() - at
+    return delay - elapsed if 0 <= elapsed < delay else 0
+
+
+def retry_after(error):
+    """The Retry-After of a refusal in seconds (a number or an HTTP date), or 0."""
+    value = str((getattr(error, "headers", None) or {}).get("Retry-After") or "").strip()
+    try:
+        if value.isdigit():
+            delay = float(value)
+        else:
+            import email.utils
+            delay = email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return max(0, min(RETRY_AFTER_MAX, delay))
+
+
+def attempt(upload, *args):
+    """One upload of a token run: a failure holds the next runs back, a success clears that.
+
+    Only called with the run lock held. The status line's own uploads are
+    apart: they read no transcript, and neither wait nor count here."""
+    try:
+        upload(*args)
+    except Exception as error:
+        targets, retry = load_retries()
+        failures = retry.get("failures")
+        failures = min(failures, 10) if type(failures) is int and failures > 0 else 0
+        retry.clear()
+        retry.update(failures=failures + 1, at=time.time(),
+                     delay=max(min(RETRY_MAX, RETRY_FIRST * 2 ** failures), retry_after(error)),
+                     offsets=os.path.exists(os.path.join(CACHE, "offsets.json")))
+        save_retries(targets)
+        raise
+    targets, retry = load_retries()
+    if retry:
+        del targets[target()]
+        save_retries(targets)
+
+
 def send():
-    """Posts what was added to the transcripts, then saves the offsets."""
+    """Posts what was added to the transcripts, saving the offsets after each accepted batch.
+
+    Every file is read before the first post, so the entry sent for a
+    message id is the best one across files."""
+    wait = deferred()
+    if wait:  # a hook's worker has no stderr; a run by hand must not look like it sent anything
+        raise RuntimeError("the last upload failed: next one in %d s (delete %s to retry now)"
+                           % (wait + 1, os.path.join(CACHE, "claude-code-retry.json")))
     path = os.path.join(CACHE, "offsets.json")
     try:
         with open(path) as f:
-            state, offsets = for_target(first_dict(f.read()))
+            saved = first_dict(f.read())
     except OSError:
-        state, offsets = for_target({})
-    found, moved = [], {}
+        saved = {}
+    state, offsets = for_target(saved)
+    # Written only when something moved, or when the targets themselves
+    # changed (a new one, or another one now used last): the file grows with
+    # the number of transcripts, and most hooks find nothing new.
+    known = saved.get("targets")
+    changed = not isinstance(known, dict) or list(known.items()) != list(state["targets"].items())
+    del saved, known
+    best, marks = {}, []
     for f in glob.glob(os.path.join(HOME, ".claude", "projects", "**", "*.jsonl"), recursive=True):
         size = os.path.getsize(f)
         if size == offsets.get(f):
             continue
-        saved = offsets.get(f, 0)
-        messages, moved[f] = read(f, saved if isinstance(saved, int) and saved <= size else 0)
-        found += messages
-    # One entry per message id: the last of its entries sorted by rank.
-    messages = list({mid: e for mid, _, e in sorted(found, key=lambda x: x[1])}.values())
-    for i in range(0, len(messages), BATCH):
-        post({"messages": messages[i:i + BATCH], "occurred_at": int(time.time())})
-    # A status can arrive before this session's first usage row exists.
-    # Reapply its measured context after insertion, including when the status
-    # is unchanged and its ordinary upload is still in the five-minute cache.
-    sessions = {m["session_id"] for m in messages}
-    if sessions:
-        # Serialize with status POSTs so reapplying an older context cannot
-        # overwrite a newer refresh that finished while tokens were uploading.
-        held = lock(status_upload_lock())
-        try:
-            with status_state() as last:
-                contexts = dict(last.get("contexts", {}))
-            for session in sessions:
-                if session in contexts:
-                    post(contexts[session])
-        finally:
-            unlock(held)
-    offsets.update(moved)
-    with open(path + ".tmp", "w") as out:
-        json.dump(state, out)
-    os.replace(path + ".tmp", path)
-    drain_status()
+        start = offsets.get(f, 0)
+        read(f, start if isinstance(start, int) and start <= size else 0, best, marks)
+    # The batch holding a session's last message: its context goes after that one.
+    ends = {session: i // BATCH for i, (_, session, _) in enumerate(best.values())}
+    messages = (entry for _, _, entry in best.values())
+    marks = iter(marks)
+    mark = next(marks, None)
+    for i in range(0, max(len(best), 1), BATCH):  # one pass without messages: offsets only
+        batch = [marshal.loads(entry) for entry in itertools.islice(messages, BATCH)]
+        if batch:
+            attempt(post, {"messages": batch, "occurred_at": int(time.time())})
+            reapply_contexts({session for session, last in ends.items() if last == i // BATCH})
+        while mark and mark[0] <= i + BATCH:
+            if offsets.get(mark[1]) != mark[2]:
+                offsets[mark[1]] = mark[2]
+                changed = True
+            mark = next(marks, None)
+        if changed:
+            # Written whole, then renamed: a run killed here keeps the previous ones.
+            with open(path + ".tmp", "w") as out:
+                out.write(json.dumps(state))
+            os.replace(path + ".tmp", path)
+            changed = False
+    attempt(drain_status)
+
+
+def reapply_contexts(sessions):
+    """Posts the last context of sessions whose messages were just accepted.
+
+    A status can arrive before this session's first usage row exists.
+    Reapply its measured context after insertion, including when the status
+    is unchanged and its ordinary upload is still in the five-minute cache."""
+    if not sessions:
+        return
+    # Serialize with status POSTs so reapplying an older context cannot
+    # overwrite a newer refresh that finished while tokens were uploading.
+    held = lock(status_upload_lock())
+    try:
+        with status_state() as last:
+            contexts = dict(last.get("contexts", {}))
+        for session in sessions:
+            if session in contexts:
+                attempt(post, contexts[session])
+    finally:
+        unlock(held)
 
 
 STATUS_EVERY = 300  # an unchanged status is posted again after that long, not before

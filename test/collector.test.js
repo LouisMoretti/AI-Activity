@@ -361,15 +361,21 @@ describe("Claude Code collector (hooks and statusLine from README.md)", () => {
     });
     await new Promise((resolve) => destination.listen(0, "127.0.0.1", resolve));
     let redirectStatus = 302;
+    let requests = 0;
     const source = http.createServer((request, response) => {
+      requests++;
       response.writeHead(redirectStatus, { Location: `http://127.0.0.1:${destination.address().port}/api/ingest/claude-code` });
       response.end();
     });
     await new Promise((resolve) => source.listen(0, "127.0.0.1", resolve));
     try {
       for (redirectStatus of [301, 302, 303, 307, 308]) {
+        // Each failure holds the next hook back: forget the previous one.
+        fs.rmSync(path.join(home, ".cache", "ai-activity", "claude-code-retry.json"), { force: true });
+        requests = 0;
         await run(cmd(`http://127.0.0.1:${source.address().port}`), { env });
         await collectorsDone(marker);
+        assert.equal(requests, 1, `${redirectStatus} was tried`);
         assert.equal(received, 0, `${redirectStatus} must not forward the key`);
         assert.equal(saved(), file, `${redirectStatus} must not advance offsets`);
       }

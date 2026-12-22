@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { startServer, newDevice, req, processesGone, tempHome } from "./helpers.js";
-import { runtimeEnv } from "./cli-env.mjs";
+import { asksFolderTrust, runtimeEnv, trustedProjects } from "./cli-env.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const require = createRequire(import.meta.url);
@@ -125,8 +125,9 @@ function interactiveClaudePty(cli, env, cwd, uploaded, modelCalled) {
     };
     child.onData((part) => {
       output += part;
-      if (!trusted && output.includes("Quick") && output.includes("safety") && output.includes("trust")) {
+      if (!trusted && asksFolderTrust(output)) {
         trusted = true;
+        console.log("claude-code: folder trust dialog shown, answering Yes");
         setTimeout(() => child.write("\x1b[B"), 300);
         setTimeout(() => child.write("\r"), 600);
       }
@@ -278,8 +279,8 @@ async function smoke(tool, cli) {
     fs.mkdirSync(path.join(home, "AppData", "Local"), { recursive: true });
   }
   if (tool === "claude-code") fs.writeFileSync(path.join(home, ".claude.json"), JSON.stringify({
-    hasCompletedOnboarding: true, lastOnboardingVersion: process.env.CLAUDE_CLI_VERSION || "2.1.337", theme: "dark",
-    projects: { [work]: { hasTrustDialogAccepted: true } },
+    hasCompletedOnboarding: true, lastOnboardingVersion: process.env.CLAUDE_CLI_VERSION || "2.1.353", theme: "dark",
+    projects: trustedProjects(work),
   }));
   const app = await startServer();
   const key = (await newDevice(app.base, `real-${tool}`)).key;
