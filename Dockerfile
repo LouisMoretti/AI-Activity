@@ -3,7 +3,7 @@
 # Node 24 LTS on Debian (glibc): better-sqlite3 ships N-API prebuilt binaries
 # for amd64 and arm64, so nothing is compiled. Node 24 runs server/*.ts as is.
 # Pinned by digest (multi-arch index); Dependabot moves it when the tag does.
-FROM node:24-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS base
+FROM node:24-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202 AS base
 
 FROM base AS build
 WORKDIR /app
