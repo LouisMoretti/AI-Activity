@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { test } from "node:test";
@@ -273,6 +274,38 @@ async function removeHome(home) {
 }
 
 /**
+ * An OpenCode 2 server that outlives the chat, like the background service
+ * `opencode run` normally uses, but ended by the test. Not `run --standalone`:
+ * it stops its server with the chat, on Windows at once, before the plugin
+ * can start the collector (the next start sends that message).
+ */
+async function openCode2Server(cli, env, cwd) {
+  const password = randomBytes(16).toString("hex");
+  const child = spawn(cli, ["serve", "--stdio", "--port", "0"],
+    { cwd, env: { ...env, OPENCODE_PASSWORD: password }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  let output = "";
+  let errors = "";
+  let ended = false;
+  child.stdout.on("data", (part) => { output += part; });
+  child.stderr.on("data", (part) => { errors += part; });
+  child.stdin.on("error", () => {});
+  child.on("error", (error) => { errors += error; ended = true; });
+  child.on("close", () => { ended = true; });
+  const stop = async () => {
+    child.stdin.end(); // the server ends with this pipe (--stdio)
+    if (!await waitFor(() => ended, 10000)) child.kill("SIGKILL");
+    await waitFor(() => ended, 5000);
+  };
+  await waitFor(() => ended || output.includes("\n"));
+  try {
+    return { url: JSON.parse(output.split("\n")[0]).url, password, stop };
+  } catch {
+    await stop();
+    throw new Error(`OpenCode 2 server did not start: ${output}${errors}`);
+  }
+}
+
+/**
  * OpenCode 2, once it chatted: its own version and tables, so this never
  * passes on version 1's, and the plugin was not refused.
  */
@@ -331,6 +364,7 @@ async function smoke(tool, cli, { v2 = false } = {}) {
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_TELEMETRY: "1",
     MOCK_API_KEY: "local-test-key", OPENCODE_DISABLE_AUTOUPDATE: "1" };
   let failure;
+  let server;
   try {
     const install = process.platform === "win32"
       ? await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
@@ -358,6 +392,7 @@ env_key = "MOCK_API_KEY"
         small_model: "openai/gpt-test",
       }));
     }
+    if (v2) server = await openCode2Server(cli, env, work);
     const before = Date.now();
     const summary = async () => (await req(app.base, "GET", `/api/u/admin/summary?tool=${tool}`)).json.total;
     const result = tool === "claude-code"
@@ -366,10 +401,10 @@ env_key = "MOCK_API_KEY"
       : await run(cli, tool === "codex"
         ? ["exec", "--skip-git-repo-check", "--dangerously-bypass-hook-trust",
           "-m", "gpt-test", "Say hello."]
-        : v2 // --standalone: no background service left running after the chat
-          ? ["run", "--standalone", "--log-level", "debug", "--model", "openai/gpt-test", "--format", "json", "Say hello."]
+        : v2
+          ? ["run", "--server", server.url, "--model", "openai/gpt-test", "--format", "json", "Say hello."]
           : ["--log-level", "DEBUG", "run", "--model", "openai/gpt-test", "--format", "json", "Say hello."],
-      env, { cwd: work, timeout: tool !== "opencode" ? 30000 : process.platform === "win32" ? 90000 : v2 ? 60000 : 30000 });
+      server ? { ...env, OPENCODE_PASSWORD: server.password } : env, { cwd: work, timeout: tool !== "opencode" ? 30000 : process.platform === "win32" ? 90000 : v2 ? 60000 : 30000 });
     if (tool === "codex") assert.equal(result.code, 0,
       `codex exec: exit ${result.code}, ${model.calls.length} model calls, ${ingest.uploads.length} uploads: ${result.output.slice(-2000)}`);
     const logDir = path.join(home, ".local", "share", "opencode", "log");
@@ -390,6 +425,7 @@ env_key = "MOCK_API_KEY"
     failure = error;
     throw error;
   } finally {
+    await server?.stop();
     await processesGone(home);
     await ingest.close();
     await model.close();

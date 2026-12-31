@@ -49,6 +49,9 @@ smoke ([CI](ci-and-tests.md)), each with its own pin
 result, because they load the plugin and store messages differently. For
 OpenCode 2 the fake model answers only once the collector run of the plugin's
 start ended: the upload must then come from the run at the end of the turn.
+The chat uses a server that outlives it, like OpenCode's own background
+service: `run --standalone` stops its server with the chat, on Windows before
+the plugin can start the collector (the next start sends that message).
 The test also checks the CLI's version, its `session_message` row, the
 collector's offset for that table and that the log shows no refused plugin.
 By hand, with an installed CLI (temporary home, no account):
