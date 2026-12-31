@@ -70,6 +70,7 @@ jobs:
       claude: ${{ steps.resolve.outputs.claude }}
       codex: ${{ steps.resolve.outputs.codex }}
       opencode: ${{ steps.resolve.outputs.opencode }}
+      opencode2: ${{ steps.resolve.outputs.opencode2 }}
     steps:
       # The pinned versions, tested by pushes, pull requests and manual runs,
       # live in test/cli-versions.json, not here: the update-pins job rewrites
@@ -99,15 +100,19 @@ jobs:
           pinned() { jq -er --arg p "$1" '.[$p] | strings' test/cli-versions.json; }
           pin_claude=$(pinned @anthropic-ai/claude-code)
           pin_codex=$(pinned @openai/codex)
+          # OpenCode 1 and 2 are two npm packages, each with its own "latest".
           pin_opencode=$(pinned opencode-ai)
+          pin_opencode2=$(pinned @opencode/cli)
           claude=$(resolve @anthropic-ai/claude-code "$pin_claude")
           codex=$(resolve @openai/codex "$pin_codex")
           opencode=$(resolve opencode-ai "$pin_opencode")
+          opencode2=$(resolve @opencode/cli "$pin_opencode2")
           {
             echo "channel=$CHANNEL"
             echo "claude=$claude"
             echo "codex=$codex"
             echo "opencode=$opencode"
+            echo "opencode2=$opencode2"
           } >> "$GITHUB_OUTPUT"
           {
             echo "### CLI versions under test ($CHANNEL)"
@@ -116,7 +121,8 @@ jobs:
             echo "| --- | --- | --- |"
             echo "| Claude Code | npm \`@anthropic-ai/claude-code\` | $claude |"
             echo "| Codex | npm \`@openai/codex\` | $codex |"
-            echo "| OpenCode | npm \`opencode-ai\` | $opencode |"
+            echo "| OpenCode v1 | npm \`opencode-ai\` | $opencode |"
+            echo "| OpenCode v2 | npm \`@opencode/cli\` | $opencode2 |"
             echo "| Antigravity | install script | latest release (per platform below) |"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -132,13 +138,14 @@ jobs:
           - { runner: windows-latest, name: windows x64, platform: windows-x64 }
           - { runner: macos-latest, name: macos, platform: macos }
     runs-on: ${{ matrix.runner }}
-    # Four tools one after the other, plus a cold install of the latest CLIs
+    # Five CLIs one after the other, plus a cold install of the latest CLIs
     # (the weekly run's cache key changes with every release).
     timeout-minutes: 20
     env:
       CLAUDE_CLI_VERSION: ${{ needs.versions.outputs.claude }}
       CODEX_CLI_VERSION: ${{ needs.versions.outputs.codex }}
       OPENCODE_CLI_VERSION: ${{ needs.versions.outputs.opencode }}
+      OPENCODE2_CLI_VERSION: ${{ needs.versions.outputs.opencode2 }}
       PTY_VERSION: "1.1.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -159,13 +166,14 @@ jobs:
         id: cli-cache
         with:
           path: ${{ runner.temp }}/collector-clis
-          key: collector-clis-${{ matrix.platform }}-claude-${{ env.CLAUDE_CLI_VERSION }}-codex-${{ env.CODEX_CLI_VERSION }}-opencode-${{ env.OPENCODE_CLI_VERSION }}-pty-${{ env.PTY_VERSION }}
+          key: collector-clis-${{ matrix.platform }}-claude-${{ env.CLAUDE_CLI_VERSION }}-codex-${{ env.CODEX_CLI_VERSION }}-opencode-${{ env.OPENCODE_CLI_VERSION }}-opencode2-${{ env.OPENCODE2_CLI_VERSION }}-pty-${{ env.PTY_VERSION }}
       - name: Install real CLIs (Linux and macOS)
         if: runner.os != 'Windows' && steps.cli-cache.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/collector-clis"
           packages=("@anthropic-ai/claude-code@$CLAUDE_CLI_VERSION"
-            "@openai/codex@$CODEX_CLI_VERSION" "opencode-ai@$OPENCODE_CLI_VERSION")
+            "@openai/codex@$CODEX_CLI_VERSION" "opencode-ai@$OPENCODE_CLI_VERSION"
+            "@opencode/cli@$OPENCODE2_CLI_VERSION")
           if [ "$RUNNER_OS" = macOS ]; then packages+=("node-pty@$PTY_VERSION"); fi
           npm install --prefix "$RUNNER_TEMP/collector-clis" --no-save "${packages[@]}"
       - name: Install real CLIs and ConPTY (Windows)
@@ -178,7 +186,8 @@ jobs:
           npm install --prefix $cliRoot --no-save `
             "@anthropic-ai/claude-code@$env:CLAUDE_CLI_VERSION" `
             "@openai/codex@$env:CODEX_CLI_VERSION" `
-            "opencode-ai@$env:OPENCODE_CLI_VERSION" "node-pty@$env:PTY_VERSION"
+            "opencode-ai@$env:OPENCODE_CLI_VERSION" "@opencode/cli@$env:OPENCODE2_CLI_VERSION" `
+            "node-pty@$env:PTY_VERSION"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Output "Cold CLI install elapsed: $((Get-Date) - $start)"
       - name: Fix macOS PTY helper permissions
@@ -197,7 +206,7 @@ jobs:
           CACHE_HIT: ${{ steps.cli-cache.outputs.cache-hit }}
         run: |
           echo "CLI cache hit (warm run): $CACHE_HIT"
-      # Antigravity runs in its own steps below, separate from the three Node
+      # Antigravity runs in its own steps below, separate from the npm
       # CLIs above, because agy is different in kind: a native binary, not an
       # npm package, so it cannot be pinned or cached with the rest. It
       # intentionally tracks the latest release (no version pin) so the smoke
@@ -253,15 +262,15 @@ jobs:
           PYTHON: python
         shell: pwsh
         run: ./test/run-cli-smoke.ps1 -Tool Codex -File test/real-cli-smoke.mjs
-      - name: "OpenCode: chat with a local model API, verify the installed plugin"
+      - name: "OpenCode v1: chat with a local model API, verify the installed plugin"
         id: opencode-unix
         if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os != 'Windows' }}
         env:
           CLI_ROOT: ${{ runner.temp }}/collector-clis/node_modules
           PYTHON: python
         shell: bash
-        run: node --test --test-name-pattern=OpenCode test/real-cli-smoke.mjs
-      - name: "OpenCode: chat with a local model API, verify the installed plugin"
+        run: node --test --test-name-pattern=OpenCode.v1 test/real-cli-smoke.mjs
+      - name: "OpenCode v1: chat with a local model API, verify the installed plugin"
         id: opencode-windows
         if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Windows' }}
         env:
@@ -269,7 +278,23 @@ jobs:
           PYTHON: python
         shell: pwsh
         # npm's plugin preinstall (up to 120 s) runs before the chat (90 s).
-        run: ./test/run-cli-smoke.ps1 -Tool OpenCode -File test/real-cli-smoke.mjs -TimeoutSec 240
+        run: ./test/run-cli-smoke.ps1 -Tool OpenCode.v1 -File test/real-cli-smoke.mjs -TimeoutSec 240
+      - name: "OpenCode v2: chat with a local model API, verify the installed plugin"
+        id: opencode2-unix
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os != 'Windows' }}
+        env:
+          CLI_ROOT: ${{ runner.temp }}/collector-clis/node_modules
+          PYTHON: python
+        shell: bash
+        run: node --test --test-name-pattern=OpenCode.v2 test/real-cli-smoke.mjs
+      - name: "OpenCode v2: chat with a local model API, verify the installed plugin"
+        id: opencode2-windows
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && runner.os == 'Windows' }}
+        env:
+          CLI_ROOT: ${{ runner.temp }}/collector-clis/node_modules
+          PYTHON: python
+        shell: pwsh
+        run: ./test/run-cli-smoke.ps1 -Tool OpenCode.v2 -File test/real-cli-smoke.mjs -TimeoutSec 180
       # Same headless agy chat on every platform of the matrix: agy --version
       # fails the step when the binary is missing, so the test below can never
       # pass as a silent skip.
@@ -298,6 +323,7 @@ jobs:
           CLAUDE: ${{ steps.claude-unix.outcome }}${{ steps.claude-windows.outcome }}
           CODEX: ${{ steps.codex-unix.outcome }}${{ steps.codex-windows.outcome }}
           OPENCODE: ${{ steps.opencode-unix.outcome }}${{ steps.opencode-windows.outcome }}
+          OPENCODE2: ${{ steps.opencode2-unix.outcome }}${{ steps.opencode2-windows.outcome }}
           ANTIGRAVITY: ${{ steps.antigravity-unix.outcome }}${{ steps.antigravity-windows.outcome }}
         run: |
           # Each tool ran in one of its two steps; the other one is "skipped".
@@ -310,7 +336,8 @@ jobs:
           rows=(
             "Claude Code|$(installed @anthropic-ai/claude-code)|$(result "$CLAUDE")"
             "Codex|$(installed @openai/codex)|$(result "$CODEX")"
-            "OpenCode|$(installed opencode-ai)|$(result "$OPENCODE")"
+            "OpenCode v1|$(installed opencode-ai)|$(result "$OPENCODE")"
+            "OpenCode v2|$(installed @opencode/cli)|$(result "$OPENCODE2")"
             "Antigravity|$agy|$(result "$ANTIGRAVITY")"
           )
           {
@@ -348,6 +375,7 @@ jobs:
           CLAUDE: ${{ needs.versions.outputs.claude }}
           CODEX: ${{ needs.versions.outputs.codex }}
           OPENCODE: ${{ needs.versions.outputs.opencode }}
+          OPENCODE2: ${{ needs.versions.outputs.opencode2 }}
         run: |
           title="Collector CLI smoke fails against the latest CLIs"
           # Failed steps as "job: step": the job names the platform, the step the tool.
@@ -362,7 +390,7 @@ jobs:
           Failed (job = platform, step = tool):
           ${failed:-- no failed step found, see the run}
 
-          npm CLIs tested: Claude Code ${CLAUDE:-?}, Codex ${CODEX:-?}, OpenCode ${OPENCODE:-?}. Antigravity: its latest release (version per platform in the run's summary).
+          npm CLIs tested: Claude Code ${CLAUDE:-?}, Codex ${CODEX:-?}, OpenCode ${OPENCODE:-?} and ${OPENCODE2:-?}. Antigravity: its latest release (version per platform in the run's summary).
 
           A new CLI release may have changed what a collector reads. Reproduce with Actions → Collector CLI smoke → Run workflow, CLI versions: latest."
           number=$(gh issue list --state open --search "\"$title\" in:title" --json number,title \
@@ -404,10 +432,11 @@ jobs:
           CLAUDE: ${{ needs.versions.outputs.claude }}
           CODEX: ${{ needs.versions.outputs.codex }}
           OPENCODE: ${{ needs.versions.outputs.opencode }}
+          OPENCODE2: ${{ needs.versions.outputs.opencode2 }}
         run: |
           branch=cli-smoke/update-pins
           file=test/cli-versions.json
-          for v in "$CLAUDE" "$CODEX" "$OPENCODE"; do
+          for v in "$CLAUDE" "$CODEX" "$OPENCODE" "$OPENCODE2"; do
             [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error title=CLI pins::bad version '$v'"; exit 1; }
           done
           rows=""
@@ -421,7 +450,8 @@ jobs:
           }
           pin "Claude Code" @anthropic-ai/claude-code "$CLAUDE"
           pin "Codex" @openai/codex "$CODEX"
-          pin "OpenCode" opencode-ai "$OPENCODE"
+          pin "OpenCode v1" opencode-ai "$OPENCODE"
+          pin "OpenCode v2" @opencode/cli "$OPENCODE2"
           if [ -z "$rows" ]; then
             echo "The pins already are the latest CLIs." >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -429,7 +459,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898599+github-actions[bot]@users.noreply.github.com"
           git switch -q -c "$branch"
-          git commit -q -am "ci: pin the collector smoke to Claude Code $CLAUDE, Codex $CODEX, OpenCode $OPENCODE"
+          git commit -q -am "ci: pin the collector smoke to Claude Code $CLAUDE, Codex $CODEX, OpenCode $OPENCODE and $OPENCODE2"
           # Same tree as the branch already pushed (same main, same versions):
           # its pull request and checks are current.
           if git fetch -q origin "$branch" 2>/dev/null && [ "$(git rev-parse 'FETCH_HEAD^{tree}')" = "$(git rev-parse 'HEAD^{tree}')" ]; then

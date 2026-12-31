@@ -674,6 +674,40 @@ describe("OpenCode collector: OpenCode 2", () => {
     }
   });
 
+  test("the API shows version 1's and version 2's messages as one tool", async () => {
+    const srv = await startServer();
+    try {
+      const env = { AI_ACTIVITY_URL: srv.base, AI_ACTIVITY_KEY: (await newDevice(srv.base, "opencode-both")).key };
+      const get = async (route) => (await req(srv.base, "GET", `/api/u/admin/${route}`, { headers: asNewClient() })).json;
+      db.exec(V1 + V2);
+      session1("ses_v1");
+      message1("msg_v1", "ses_v1", T, usage(100, 20, 10));
+      session2("ses_v1"); // migrated, then continued in version 2
+      message2("msg_v1", "ses_v1", T, usage(100, 20, 10));
+      message2("msg_v1_more", "ses_v1", T + 1000, usage(10, 5));
+      session2("ses_v2");
+      message2("msg_v2", "ses_v2", T + 2000, usage(1000, 200, 0, 30, 4));
+      await run(env);
+      const tokens = 130 + 15 + 1234;
+      for (const query of ["", "?tool=opencode"]) {
+        const { total } = await get(`summary${query}`);
+        assert.deepEqual([total.events, total.tokens, total.sessions], [3, tokens, 2], `summary${query}`);
+        assert.deepEqual(total.by_tool.map((t) => [t.name, t.tokens]), [["opencode", tokens]]);
+        assert.deepEqual(total.by_model.map((m) => [m.name, m.tokens]), [["openai/gpt-test", tokens]]);
+      }
+      const { sessions, total } = await get("sessions?tool=opencode");
+      assert.equal(total, 2);
+      assert.deepEqual(Object.fromEntries(sessions.map((s) => [s.session_id, [s.tool, s.events]])),
+        { ses_v1: ["opencode", 2], ses_v2: ["opencode", 1] });
+      // The three messages are seconds apart: one day, or two around midnight.
+      const { days } = await get("activity?tool=opencode");
+      assert.equal(days.reduce((sum, d) => sum + d.tokens, 0), tokens);
+      assert.deepEqual((await get("activity")).days, days, "no other tool has activity");
+    } finally {
+      await srv.stop();
+    }
+  });
+
   test("the plugin has OpenCode 2's shape and collects at start and at the end of each turn", async () => {
     // Installed next to a stub that only notes each run.
     fs.mkdirSync(path.join(home, "plugins"));
