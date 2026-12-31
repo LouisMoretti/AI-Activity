@@ -319,7 +319,7 @@ test("installed OpenCode plugin uploads its SQLite message once", async () => {
   try {
     const plugin = path.join(f.home, ".config", "opencode", "plugins", "ai-activity.js");
     f.wire.refuseOnce();
-    const hooks = await (await import(pathToFileURL(plugin).href)).AIActivity({});
+    const hooks = await (await import(pathToFileURL(plugin).href)).default.server({});
     assert.ok(await waitFor(() => f.wire.captured.length === 1, f.wire.errors));
     assert.ok(await processesGone(f.home));
     assert.equal((await f.summary()).events, 0);

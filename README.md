@@ -892,8 +892,11 @@ on OpenCode's PATH.
 
 What it does:
 
+- Both OpenCode 1 (1.18 or newer) and OpenCode 2 work, as one tool. After
+  moving to OpenCode 2, run the install command again: collectors before
+  version 5 do not see its sessions. What was missed is then sent.
 - The plugin runs the collector, detached, when OpenCode starts and
-  whenever a session goes idle (one run at a time; a trigger during a run
+  whenever a session finishes a turn (one run at a time; a trigger during a run
   schedules one more run after it).
 - The collector reads OpenCode's own database
   (`~/.local/share/opencode/opencode.db`, or under `XDG_DATA_HOME` /
@@ -925,7 +928,7 @@ What it does:
   longer (at most a day). Until then a run stops before it reads the
   database, so an outage does not cost a full read per turn. A run by hand
   or from cron stops too, but says so on stderr and exits 1. The backlog goes
-  out with the first session that goes idle (or OpenCode start) after the
+  out with the first turn that ends (or OpenCode start) after the
   back-off. It is kept per server and key in `opencode.json`: an accepted
   batch clears it, and so does deleting the file (which resends everything).
 
@@ -1015,7 +1018,7 @@ Each tool has one Python script in `collectors/`. They share the same design:
 | `claude-code.py` | `~/.claude/ai-activity-claude-code.py` (Windows status wrapper: `.ps1` next to it) | the `UserPromptSubmit`, `PostToolUse`, `Stop`, `StopFailure` and `SessionEnd` hooks (tokens); the statusLine, every refresh (quotas, context) | `~/.claude/projects/**/*.jsonl` (sessions and subagents) | `offsets.json` (byte offset per transcript), `claude-code-retry.json` (the wait after a failed upload, per target), `status.json` (posted/pending status and recent contexts per target) | `lock`, `waiter.lock`, `status-state.lock`, `status-<target>.lock` |
 | `codex.py` | `~/.codex/ai-activity-codex.py` | the `UserPromptSubmit`, `PostToolUse`, `Stop` and `SessionEnd` hooks; by hand or cron | `~/.codex/sessions`, `~/.codex/archived_sessions` (`CODEX_HOME`) | `codex.json` (byte offset and parser state per rollout), `codex-retry.json` (wait after a failed upload, per target) | `codex.lock`, `codex-waiter.lock` |
 | `cursor.py` | `~/.cursor/hooks/ai-activity-cursor.py` (Windows: `ai-activity-cursor.ps1` next to it) | `afterAgentResponse` user hook; by hand or cron | stdin metrics, then `cursor.db` | `cursor.db` (metrics and one revision checkpoint per target; `--replay` resets the current target) | SQLite transactions, `cursor-db-init.lock`, `cursor.lock`, `cursor-waiter.lock` |
-| `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and on `session.idle`; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database, and the messages accepted in that millisecond; the back-off after a failed upload) | `opencode.lock` |
+| `opencode.py` | `~/.config/opencode/ai-activity-opencode.py` and `plugins/ai-activity.js` (`XDG_CONFIG_HOME`) | `opencode-plugin.js`, at start and after each turn; by hand or cron | `~/.local/share/opencode/opencode.db` (`XDG_DATA_HOME`, `OPENCODE_DB`), numeric fields only | `opencode.json` (last `time_updated` sent, per database, and the messages accepted in that millisecond; the back-off after a failed upload) | `opencode.lock` |
 | `antigravity.py` | `~/.gemini/ai-activity-antigravity.py` (`GEMINI_CLI_HOME`) | the `PostInvocation` and `Stop` hooks; by hand or cron | `~/.gemini/{antigravity,antigravity-cli,antigravity-ide}/conversations/*.db` (`GEMINI_CLI_HOME`); quotas from `agy`, opt-in | `antigravity.json` (per database checkpoints, the back-off after a failed upload), `antigravity-quota.json` (quota probe throttle) | `antigravity.lock`, `antigravity-waiter.lock`, `antigravity-quota.lock` |
 
 How each one is started:

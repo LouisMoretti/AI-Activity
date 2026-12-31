@@ -6,7 +6,7 @@
 
 1. Real Claude Code, Codex, Cursor, OpenCode or Antigravity activity → new tokens
    and sessions appear, no duplicates (Codex: after `codex exec`, or any
-   turn once the hook is trusted; OpenCode: once a session goes idle;
+   turn once the hook is trusted; OpenCode: once a turn ends;
    Antigravity: after a turn's hook fires; Cursor: after an IDE Agent
    response reports the four measured counters).
 2. Cursor: repeat response/stop generation ids → one turn; a refused

@@ -15,7 +15,11 @@ const ballast = cfg.ballastMB ? Buffer.alloc(cfg.ballastMB * MB, 1) : null; // r
 const lines = (kind) => (fs.existsSync(cfg.log) ? fs.readFileSync(cfg.log, "utf8").split("\n").filter((l) => l.startsWith(kind)) : []);
 const idleEvent = { event: { type: "session.idle", properties: { sessionID: "ses_x" } } };
 const out = { runtime: typeof Bun !== "undefined" ? `bun ${Bun.version}` : `node ${process.version}` };
-const load = async (i) => (await import(`${pathToFileURL(cfg.plugin).href}?i=${i}`)).AIActivity({});
+/** The plugin's OpenCode 1 entry (a named export up to version 4). */
+const load = async (i) => {
+  const plugin = await import(`${pathToFileURL(cfg.plugin).href}?i=${i}`);
+  return (plugin.default?.server ?? plugin.AIActivity)({});
+};
 /** Waits until n runs of the stub started and ended, then a moment for the plugin's own exit handler. */
 const settle = async (n) => {
   for (let i = 0; i < 400 && (lines("start").length < n || lines("end").length < n); i++) await sleep(10);
@@ -29,7 +33,7 @@ if (cfg.mode === "cost") {
   let n = 0;
   for (let i = 0; i < cfg.samples; i++) {
     const t = performance.now();
-    const pending = (await import(`${pathToFileURL(cfg.plugin).href}?i=${i}`)).AIActivity({}); // runs synchronously up to the spawn
+    const pending = load(i); // runs synchronously up to the spawn
     init.push(performance.now() - t);
     const hooks = await pending;
     await settle(++n);

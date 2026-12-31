@@ -116,7 +116,7 @@ describe("OpenCode collector (plugin from README.md)", () => {
     install(srv.base);
     const plugin = path.join(configDir(), "plugins", "ai-activity.js");
     fs.writeFileSync(plugin, PLUGIN);
-    hooks = await (await import(pathToFileURL(plugin).href)).AIActivity({});
+    hooks = await (await import(pathToFileURL(plugin).href)).default.server({});
     assert.ok(await waitFor(async () => (await summary()).events === 4), "4 messages stored");
     const t = await summary();
     assert.equal(t.tokens, 27929 + 1070 + 15 + 10);
@@ -504,5 +504,215 @@ describe("OpenCode collector: back-off after a failed upload", () => {
     answer = () => [200];
     assert.equal((await run()).code, 0);
     assert.deepEqual(received, ["msg_1", "msg_2"]);
+  });
+});
+
+// OpenCode 2 keeps the database but writes to session_message / session_v2,
+// where it also copied OpenCode 1's messages, with their ids. Made-up data in
+// its schema (2.6.7).
+describe("OpenCode collector: OpenCode 2", () => {
+  const PYTHON = process.platform === "win32" ? "python" : "python3";
+  const COLLECTOR = fileURLToPath(new URL("../collectors/opencode.py", import.meta.url));
+  const KEY = "ak_v2";
+  const V1 = `CREATE TABLE session (id text PRIMARY KEY, parent_id text, title text);
+    CREATE TABLE message (id text PRIMARY KEY, session_id text, time_created integer, time_updated integer, data text);`;
+  const V2 = `CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, fork_session_id text, title text, time_created integer);
+    CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text, seq integer, time_created integer,
+      time_updated integer, data text);
+    CREATE TABLE session_part (message_id text, ordinal integer, data text);`;
+  const T = START;
+  const usage = (input, output, reasoning = 0, read = 0, write = 0) => ({ input, output, reasoning, cache: { read, write } });
+  let home, file, db, rec;
+
+  const statePath = () => path.join(home, ".cache", "ai-activity", "opencode.json");
+  const session1 = (id, parent = null) => db.prepare("INSERT INTO session VALUES (?, ?, 'secret title')").run(id, parent);
+  const session2 = (id, { parent = null, fork = null, created = T } = {}) =>
+    db.prepare("INSERT INTO session_v2 VALUES (?, ?, ?, 'secret title', ?)").run(id, parent, fork, created);
+  const message1 = (id, session, at, tokens) => db.prepare("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(id, session, at - 500, at,
+    JSON.stringify({ role: "assistant", providerID: "openai", modelID: "gpt-test", time: { created: at - 500, completed: at },
+      tokens: { total: tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write, ...tokens } }));
+  let seq = 0;
+  function message2(id, session, at, tokens, { type = "assistant", model = "gpt-test", completed = true } = {}) {
+    const data = { model: { id: model, providerID: "openai", variant: "default" }, time: { created: at - 500 }, content: [], tokens };
+    if (type === "assistant" && completed) data.time.completed = at + 20; // a migrated message's differs by some ms
+    if (type === "compaction") Object.assign(data, { status: "completed", summary: "secret summary" });
+    if (type === "user") Object.assign(data, { text: "secret prompt", model: undefined });
+    db.prepare(`INSERT INTO session_message VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET time_updated = excluded.time_updated, data = excluded.data`)
+      .run(id, session, type, seq++, at - 500, at, JSON.stringify(data));
+  }
+  /** One run, and the entries it sent. */
+  const run = (env = {}) => new Promise((resolve, reject) => {
+    execFile(PYTHON, [COLLECTOR], { windowsHide: true, env: { ...process.env, HOME: home, USERPROFILE: home, OPENCODE_DB: file,
+      AI_ACTIVITY_URL: rec.base, AI_ACTIVITY_KEY: KEY, ...env } }, (error, _out, stderr) => {
+      if (error) return reject(new Error(stderr || error.message));
+      assert.equal(stderr, "");
+      resolve(rec.take());
+    });
+  });
+  const ids = (sent) => sent.map((m) => m.message_id);
+
+  beforeEach(async () => {
+    home = tempHome("ai-activity-opencode-v2-");
+    file = path.join(home, "opencode.db");
+    db = new Database(file);
+    rec = await recordingServer();
+  });
+  afterEach(async () => {
+    db.close();
+    await rec.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+
+  test("a version 2 database alone: answers, subagents as their root, compactions, reasoning apart", async () => {
+    db.exec(V2);
+    session2("ses_root");
+    session2("ses_sub", { parent: "ses_root" });
+    message2("msg_user", "ses_root", T + 1, undefined, { type: "user" });
+    message2("msg_a", "ses_root", T + 2, usage(10, 20, 30, 40, 50));
+    message2("msg_b", "ses_sub", T + 3, usage(1, 2), { model: "gpt-other" });
+    message2("msg_compact", "ses_root", T + 4, usage(5, 6, 0, 7), { type: "compaction" });
+    message2("msg_failed", "ses_root", T + 5, undefined);
+    const sent = await run();
+    assert.deepEqual(ids(sent), ["msg_a", "msg_b", "msg_compact"]);
+    assert.deepEqual(sent[0], { message_id: "msg_a", session_id: "ses_root", provider_id: "openai", model_id: "gpt-test",
+      occurred_at: Math.floor((T + 22) / 1000), utc_offset_min: sent[0].utc_offset_min,
+      usage: { input_tokens: 10, output_tokens: 20, reasoning_tokens: 30, cache_read_tokens: 40, cache_write_tokens: 50 } });
+    assert.deepEqual([sent[1].session_id, sent[1].model_id], ["ses_root", "gpt-other"]);
+    assert.equal(sent[2].occurred_at, Math.floor((T + 4 - 500) / 1000), "a compaction only has its start");
+    assert.ok(!JSON.stringify(sent).includes("secret"));
+    assert.deepEqual(await run(), [], "nothing new, nothing sent");
+  });
+
+  test("an answer being written is sent again with its final counts", async () => {
+    db.exec(V2);
+    session2("ses_root");
+    message2("msg_a", "ses_root", T, undefined, { completed: false });
+    assert.deepEqual(await run(), [], "no tokens yet");
+    message2("msg_a", "ses_root", T + 10, usage(1, 2), { completed: false });
+    assert.deepEqual((await run()).map((m) => m.usage.output_tokens), [2]);
+    message2("msg_a", "ses_root", T + 20, usage(1, 9));
+    assert.deepEqual((await run()).map((m) => m.usage.output_tokens), [9]);
+  });
+
+  test("an upgraded database: migrated messages are sent once, as before, and the ones since go out", async () => {
+    db.exec(V1);
+    session1("ses_old");
+    session1("ses_old_sub", "ses_old");
+    message1("msg_old_1", "ses_old", T, usage(1, 2, 3));
+    message1("msg_old_2", "ses_old_sub", T + 5000, usage(4, 5));
+    const before = await run();
+    assert.deepEqual(ids(before), ["msg_old_1", "msg_old_2"]);
+    // State as collector version 4 left it: no offset for OpenCode 2's table.
+    assert.ok(!Object.keys(targetOffsets(statePath(), rec.base, KEY)).some((k) => k.startsWith("v2 ")));
+
+    db.exec(V2);
+    session2("ses_old");
+    session2("ses_old_sub", { parent: "ses_old" });
+    message2("msg_old_1", "ses_old", T, usage(1, 2, 3));
+    message2("msg_old_2", "ses_old_sub", T + 5000, usage(4, 5));
+    message2("msg_new", "ses_old", T + 9000, usage(6, 7));
+    // Written by version 2 before version 1's last message (both were in use).
+    message2("msg_between", "ses_old", T + 2000, usage(8, 9));
+    assert.deepEqual(ids(await run()), ["msg_between", "msg_new"]);
+    assert.deepEqual(await run(), []);
+    // Version 1 still used next to version 2.
+    message1("msg_old_3", "ses_old", T + 9500, usage(1, 1));
+    message2("msg_new_2", "ses_old", T + 9400, usage(1, 1));
+    assert.deepEqual(ids(await run()), ["msg_old_3", "msg_new_2"]);
+    // A new server gets everything once, the migrated ones exactly as before.
+    const all = await run({ AI_ACTIVITY_KEY: "ak_new" });
+    assert.deepEqual(ids(all).sort(), ["msg_between", "msg_new", "msg_new_2", "msg_old_1", "msg_old_2", "msg_old_3"]);
+    assert.deepEqual(all.slice(0, 2), before);
+  });
+
+  test("a fork's copies of its parent's messages are not counted again", async () => {
+    db.exec(V2);
+    session2("ses_root");
+    message2("msg_a", "ses_root", T, usage(1, 2));
+    message2("msg_c", "ses_root", T + 100, usage(3, 4), { type: "compaction" });
+    session2("ses_fork", { fork: "ses_root", created: T + 5000 });
+    message2("msg_f_0", "ses_fork", T, usage(1, 2));
+    message2("msg_f_1", "ses_fork", T + 100, usage(3, 4), { type: "compaction" });
+    message2("msg_own", "ses_fork", T + 6000, usage(5, 6));
+    const sent = await run();
+    assert.deepEqual(ids(sent), ["msg_a", "msg_c", "msg_own"]);
+    assert.equal(sent[2].session_id, "ses_fork");
+  });
+
+  test("tables of neither version, or version 1's unused session_message, are not an error", async () => {
+    assert.deepEqual(await run(), [], "an empty database");
+    db.exec(V1);
+    db.exec("CREATE TABLE session_message (id text PRIMARY KEY, session_id text, type text)");
+    session1("ses_old");
+    message1("msg_old", "ses_old", T, usage(1, 2));
+    assert.deepEqual(ids(await run()), ["msg_old"]);
+  });
+
+  test("a server that stored the migrated messages does not count them again", async () => {
+    const srv = await startServer();
+    try {
+      const env = { AI_ACTIVITY_URL: srv.base, AI_ACTIVITY_KEY: (await newDevice(srv.base, "opencode-v2")).key };
+      const total = async () => {
+        const t = (await req(srv.base, "GET", "/api/u/admin/summary?tool=opencode", { headers: asNewClient() })).json.total;
+        return [t.events, t.tokens, t.sessions];
+      };
+      db.exec(V1);
+      session1("ses_old");
+      message1("msg_old", "ses_old", T, usage(100, 20, 10));
+      await run(env);
+      assert.deepEqual(await total(), [1, 130, 1]);
+      // Even once version 1's tables are gone and all of version 2's is sent.
+      db.exec(`DROP TABLE message; DROP TABLE session; ${V2}`);
+      session2("ses_old");
+      message2("msg_old", "ses_old", T, usage(100, 20, 10));
+      message2("msg_new", "ses_old", T + 1, usage(1, 2, 5)); // more reasoning than output: added to it
+      await run(env);
+      assert.deepEqual(await total(), [2, 138, 1]);
+    } finally {
+      await srv.stop();
+    }
+  });
+
+  test("the plugin has OpenCode 2's shape and collects at start and at the end of each turn", async () => {
+    // Installed next to a stub that only notes each run.
+    fs.mkdirSync(path.join(home, "plugins"));
+    const runs = path.join(home, "runs");
+    fs.writeFileSync(path.join(home, "ai-activity-opencode.py"), `open(${JSON.stringify(runs)}, "a").write("x")\n`);
+    const file = path.join(home, "plugins", "ai-activity.js");
+    fs.writeFileSync(file, PLUGIN);
+    const module = await import(pathToFileURL(file).href);
+    assert.deepEqual(Object.keys(module), ["default"], "OpenCode 1 refuses exports that are not plugins");
+    const plugin = module.default;
+    assert.equal(plugin.id, "ai-activity");
+    const count = () => (fs.existsSync(runs) ? fs.readFileSync(runs, "utf8").length : 0);
+    const reaches = async (n) => {
+      assert.ok(await waitFor(() => count() === n), `${count()} runs, expected ${n}`);
+      assert.ok(await processesGone(home));
+      assert.equal(count(), n);
+    };
+    let push, options;
+    const ctx = { event: { subscribe(o) {
+      options = o;
+      return (async function* () {
+        while (!o.signal.aborted) yield await new Promise((resolve) => { push = resolve; });
+      })();
+    } } };
+    const cleanup = plugin.setup(ctx);
+    assert.equal(typeof cleanup, "function");
+    await reaches(1);
+    let n = 1;
+    for (const type of options.types) {
+      push({ type, data: { sessionID: "ses_root" } });
+      await reaches(++n);
+    }
+    assert.deepEqual(options.types.map((t) => t.split(".").at(-1)), ["succeeded", "failed", "interrupted"]);
+    push({ type: "session.step.ended", data: {} });
+    await reaches(n);
+    cleanup();
+    assert.ok(options.signal.aborted);
+    // A stream that fails never reaches OpenCode.
+    plugin.setup({ event: { subscribe() { throw new Error("no events"); } } });
+    await reaches(n + 1);
   });
 });

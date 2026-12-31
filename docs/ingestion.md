@@ -182,9 +182,10 @@ Same batch shape (`messages`, `rate_limits`, `context`, `occurred_at`,
 ### OpenCode sources → payload mapping (`POST /api/ingest/opencode`)
 
 `{messages: [...]}`, one entry per assistant message of `opencode.db`
-(OpenCode 1.18 schema; `message.data` is JSON):
+(`data` is JSON). OpenCode 1 (1.18 schema) and OpenCode 2 (2.6 schema) are
+the same tool, `opencode`:
 
-| Database source | Payload field |
+| Database source (OpenCode 1) | Payload field |
 | --- | --- |
 | `message.id` (`msg_…`) | `messages[].message_id` → stored as `opencode:<id>` |
 | `message.session_id`, walked up `session.parent_id` to the root | `messages[].session_id` |
@@ -193,12 +194,18 @@ Same batch shape (`messages`, `rate_limits`, `context`, `occurred_at`,
 | machine clock at that time | `messages[].utc_offset_min` |
 | `data.tokens.input` / `output` / `reasoning` / `cache.read` / `cache.write` / `total` | `usage.input_tokens` / `output_tokens` / `reasoning_tokens` / `cache_read_tokens` / `cache_write_tokens` / `total_tokens` |
 
+- OpenCode 2 has the same fields in `session_message` (`type` `assistant`,
+  and `compaction` when it has tokens) and `session_v2.parent_id`, except
+  `data.model.providerID` / `data.model.id` and no `total`. Messages it
+  migrated from version 1 keep their id and are sent from `message` while
+  that table exists.
 - The `opencode:` prefix is required: OpenCode ids look like Anthropic ids
   (`msg_…`) and must never collide with them. Other ids store no usage.
 - OpenCode 1.18 counts reasoning apart from output (its `total` adds it):
   stored output is `output + reasoning`. When `total` shows reasoning
   already inside output (`total = input + output + cache`, reasoning ≤
   output), it is not added twice. Input excludes the cache already.
+  OpenCode 2 always stores reasoning apart, and sends no `total`.
 - Subagent (child) sessions are sent as their root session, so a
   conversation counts once, like Claude Code subagents.
 - A message still being written is sent with its partial counts and
