@@ -140,7 +140,18 @@
   when set, which the installer honors) reads OpenCode's SQLite
   database read-only (`~/.local/share/opencode/opencode.db`, or under
   `XDG_DATA_HOME`, or `OPENCODE_DB`), selecting
-  numeric fields only (never the `part` table, titles or paths). It sends
+  numeric fields only (never the `part` table, titles or paths). OpenCode 1
+  writes to `message` and `session`; OpenCode 2 uses the same file but writes
+  to `session_message` and `session_v2`, where it also copied the version 1
+  messages with their ids, counts and `time_updated`. The collector reads
+  whichever pairs exist and skips in the second one what `message` has, so a
+  migrated message is sent as before and once. Each has its own offset (`<database>` and
+  `v2 <database>`): the first run after an update sends all that version 2
+  wrote. Compactions with tokens are sent too (version 1 stored them as
+  assistant messages). A fork's copies of its parent's messages (new ids,
+  older than the fork's session) are skipped. Version 2 also adds usage that
+  belongs to no message (titles, for example) to its session totals
+  only: it is not sent. It sends
   assistant messages changed since the last accepted `time_updated`
   (`~/.cache/ai-activity/opencode.json`, per database, saved after each
   accepted batch; lock `opencode.lock`), so the database is the queue.
@@ -149,9 +160,10 @@
   (`sent <database>` next to it: id → fingerprint of the entry sent, at
   most 1,000), and one that is unchanged is not sent again, so a run with
   nothing new makes no request and never loads the HTTP client (about 70 ms
-  of CPU). The query has no index to use (`message.time_updated` has none
+  of CPU). The queries have no index to use (`time_updated` has none
   and the database is never altered): every run reads the whole `message`
-  table, so its cost grows with the history (budgets below).
+  and `session_message` tables, so its cost grows with the history (budgets
+  below, measured on a version 1 database).
   A failed post is therefore followed by a back-off (issue #331), noted next
   to the target's offsets as `"retry": {failures, failed_at, retry_at}`:
   30 s doubling to 15 minutes, or a longer `Retry-After` of at most a day.
@@ -164,9 +176,14 @@
   database. Nothing wakes up when it ends: the next trigger sends the backlog.
   The plugin (`collectors/opencode-plugin.js` →
   `~/.config/opencode/plugins/ai-activity.js`) runs it detached (with
-  `python` on Windows, `python3` elsewhere) at OpenCode start and on every
-  `session.idle`: one run at a time, a trigger during a run schedules one
-  more after it, and a spawn error is ignored.
+  `python` on Windows, `python3` elsewhere) at OpenCode start and at the end
+  of every turn: one run at a time, a trigger during a run schedules one
+  more after it, and a spawn error is ignored. Its one default export serves
+  both versions: OpenCode 1 calls `server()` and sends `session.idle`;
+  OpenCode 2 refuses a plugin without a default `id` and `setup()`, declares
+  `session.idle` but never sends it, so `setup()` subscribes to
+  `session.execution.succeeded`, `.failed` and `.interrupted`. Version 2
+  loads it once per open project: the instances share one state.
   Overhead (issue #245): `node scripts/bench/opencode.ts` (Linux only; its
   header lists what it measures) builds fake databases of OpenCode's schema
   and compares the collector run by run with another copy (`--ab`).
@@ -182,8 +199,8 @@
   peak RSS under 40 MB + 1.5 KB per message and about 320 bytes sent per
   message; a failed run costs about what its read costs and saves only its
   back-off, a run during the back-off under 120 ms whatever the history, and
-  waiting runs use no CPU. Only the `message` table is read (the `part`
-  table, however large, does not matter).
+  waiting runs use no CPU. Only the message tables are read (the part
+  tables, however large, do not matter).
 - The Cursor collector (`collectors/cursor.py`, copied to
   `~/.cursor/hooks/ai-activity-cursor.py`, run by the `afterAgentResponse`
   hook in `~/.cursor/hooks.json`; on Windows through

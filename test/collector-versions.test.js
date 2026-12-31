@@ -34,7 +34,7 @@ const RECORDED = {
   "claude-code": { version: 6, sha256: "c7e902aa40c5f69b5af2ec61b3624aae13f6218980969dc7e590a1632073a4a5" },
   codex: { version: 5, sha256: "35c08a2d0fcd0cf30a5bf25c04ee53a70fa1959b8ee8e251bc8d7464667e63ce" },
   antigravity: { version: 7, sha256: "c7d2b9a62965348cad166a135b76874f2a152dd1f477949fc0e5859cffbef9b6" },
-  opencode: { version: 4, sha256: "63dafb343437908bf59df74048bac6749970feb149c7b03d66bfd07abcb9c182" },
+  opencode: { version: 5, sha256: "8a435475bcbf65484d4bde29ae415358fc37f55d52e5999f4b7ae9b7a6e58eec" },
 };
 const digest = (tool) => createHash("sha256").update(FILES[tool].map(read).join("\0")).digest("hex");
 const scriptOf = (tool) => FILES[tool].find((f) => f.endsWith(".py"));

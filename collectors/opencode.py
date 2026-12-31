@@ -2,19 +2,24 @@
 """AI Activity collector for OpenCode (see README.md, "Send OpenCode usage").
 
 Run by the OpenCode plugin (collectors/opencode-plugin.js) when OpenCode
-starts and whenever a session goes idle (or by hand, or from cron: it is
-idempotent). It reads the assistant messages changed in OpenCode's local
+starts and whenever a session finishes a turn (or by hand, or from cron: it
+is idempotent). It reads the assistant messages changed in OpenCode's local
 database since the last accepted upload and posts one entry per message
 with its token counts, provider and model. Only ids, provider, model, time
 and counts are selected from the database: prompts, replies and tool output
 are never read.
+
+OpenCode 1 writes its messages to the `message` table, OpenCode 2 to
+`session_message` in the same database, where it also copied the older ones
+with their ids. Both are read, a message in both only from `message`.
 
 Subagent sessions are sent as their root session, so a conversation with
 subagents counts once (like Claude Code's subagents).
 
 How far each database was sent is kept in ~/.cache/ai-activity/opencode.json,
 per server and device key (a new one gets the whole history), as the
-`time_updated` of the last message of the last batch the server accepted. It
+`time_updated` of the last message of the last batch the server accepted, for
+each of the two tables. It
 is saved after every accepted batch, never before, so nothing is lost while
 the server is down: the next run sends the backlog with its original times.
 Messages already accepted in that last millisecond are remembered too (id and
@@ -48,7 +53,7 @@ else:
 
 # Bump on every change to this file or to opencode-plugin.js, with COLLECTOR_VERSIONS in
 # shared/collectors.ts: the server flags older copies as outdated.
-VERSION = 4
+VERSION = 5
 COLLECTOR = {"name": "opencode", "version": VERSION}
 SERVER = os.environ.get("AI_ACTIVITY_URL", "<server>")
 KEY = os.environ.get("AI_ACTIVITY_KEY", "<device key>")
@@ -59,6 +64,7 @@ DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
 DB = os.environ.get("OPENCODE_DB") or os.path.join(DATA, "opencode", "opencode.db")
 CACHE = os.path.join(HOME, ".cache", "ai-activity")
 BATCH = 400
+V2 = "v2 "  # offsets key prefix: how far OpenCode 2's table was sent
 SENT = "sent "  # offsets key prefix: the messages accepted in the offset's own millisecond
 SENT_KEPT = 1000  # more than that in one millisecond: none kept, they are sent again
 RETRY = "retry"  # offsets key: the back-off after failed uploads (see back_off)
@@ -79,6 +85,23 @@ WHERE time_updated >= ? AND json_extract(data, '$.role') = 'assistant'
 ORDER BY time_updated
 """
 
+# The same columns from OpenCode 2 (no total: reasoning is always apart from
+# output). A compaction is a model call too; OpenCode 1 stored it as an
+# assistant message. A fork starts with copies of its parent's messages under
+# new ids: they are older than the fork, and were counted in the parent.
+QUERY_V2 = """
+SELECT m.id, m.session_id, m.time_updated,
+       json_extract(m.data, '$.model.providerID'), json_extract(m.data, '$.model.id'),
+       json_extract(m.data, '$.time.completed'), json_extract(m.data, '$.time.created'),
+       json_extract(m.data, '$.tokens.input'), json_extract(m.data, '$.tokens.output'),
+       json_extract(m.data, '$.tokens.reasoning'), json_extract(m.data, '$.tokens.cache.read'),
+       json_extract(m.data, '$.tokens.cache.write'), NULL
+FROM session_message m JOIN session_v2 s ON s.id = m.session_id
+WHERE m.time_updated >= ? AND m.type IN ('assistant', 'compaction')
+  AND (s.fork_session_id IS NULL OR m.time_created >= s.time_created)
+"""
+NOT_IN_V1 = "  AND NOT EXISTS (SELECT 1 FROM message v1 WHERE v1.id = m.id)\n"
+
 
 def utc_offset(ts):
     """This machine's UTC offset at that time, in minutes (daylight saving included)."""
@@ -94,9 +117,13 @@ def num(v):
     return v if isinstance(v, (int, float)) and v > 0 else 0
 
 
-def roots(db):
+def tables(db):
+    return {name for name, in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+
+def roots(db, table):
     """Each session's root: a subagent's session points to its parent's."""
-    parent = dict(db.execute("SELECT id, parent_id FROM session"))
+    parent = dict(db.execute("SELECT id, parent_id FROM %s" % table))
     known = {}  # session -> root, for walks that ended at a real root (not on a cycle)
 
     def root(s):
@@ -116,14 +143,22 @@ def roots(db):
     return root
 
 
-def read(since):
-    """Assistant messages with tokens changed since `since` (ms), oldest first, as (time_updated, entry)."""
+def read(since, v2=False):
+    """Assistant messages with tokens changed since `since` (ms), oldest first, as (time_updated, entry).
+    From OpenCode 1's tables, or OpenCode 2's: none where the database does not have them."""
     db = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(DB), uri=True, timeout=30)
     try:
-        root = roots(db)
+        found = tables(db)
+        # session_message alone is not OpenCode 2: late 1.x versions have an unused one.
+        if not ({"session_message", "session_v2"} if v2 else {"message", "session"}) <= found:
+            return []
+        query = QUERY
+        if v2:
+            query = QUERY_V2 + (NOT_IN_V1 if "message" in found else "") + "ORDER BY m.time_updated\n"
+        root = roots(db, "session_v2" if v2 else "session")
         out = []
         for (mid, session, updated, provider, model, completed, created,
-             inp, output, reasoning, cread, cwrite, total) in db.execute(QUERY, (since,)):
+             inp, output, reasoning, cread, cwrite, total) in db.execute(query, (since,)):
             when = completed or created
             usage = {"input_tokens": num(inp), "output_tokens": num(output), "reasoning_tokens": num(reasoning),
                      "cache_read_tokens": num(cread), "cache_write_tokens": num(cwrite)}
@@ -360,6 +395,38 @@ def unlock(f):
     f.close()
 
 
+def send(stored, state, path, key, v2=False):
+    """Post what changed in one OpenCode version's table; its offset is state[key]."""
+    # time_updated (ms) of the last message accepted, per database and table (one
+    # offset for both would skip what one version wrote before the other's last
+    # message). The next run starts at that same millisecond: a message updated
+    # then is sent again rather than missed (the server stores it once). A message
+    # still being written is sent again with its final counts once it changes.
+    since = state.get(key, 0)
+    # What was accepted in that millisecond (message id -> fingerprint of the
+    # entry sent): the same message, unchanged, is not sent a second time.
+    # Without it (older state, or more than SENT_KEPT of them) it is.
+    done = state.get(SENT + key)
+    done = done if isinstance(done, dict) else {}
+    rows = [(updated, entry) for updated, entry in read(since, v2)
+            if not (updated == since and done.get(entry["message_id"]) == fingerprint(entry))]
+    for i in range(0, len(rows), BATCH):
+        chunk = rows[i:i + BATCH]
+        try:
+            post({"messages": [e for _, e in chunk]})
+        except Exception as error:
+            back_off(state, error)
+            save(path, stored)
+            raise
+        state.pop(RETRY, None)
+        if chunk[-1][0] != since:
+            since, done = chunk[-1][0], {}
+        done.update((e["message_id"], fingerprint(e)) for u, e in chunk if u == since)
+        state[key] = since
+        state[SENT + key] = done if len(done) <= SENT_KEPT else {}
+        save(path, stored)
+
+
 def main():
     if not os.path.exists(DB):
         return
@@ -378,33 +445,8 @@ def main():
         wait = deferred(state)
         if wait:
             raise RuntimeError("the last upload failed; next try in %d s (nothing is lost)" % (wait + 1))
-        # time_updated (ms) of the last message accepted, per database. The next
-        # run starts at that same millisecond: a message updated then is sent
-        # again rather than missed (the server stores it once). A message still
-        # being written is sent again with its final counts once it changes.
-        since = state.get(DB, 0)
-        # What was accepted in that millisecond (message id -> fingerprint of the
-        # entry sent): the same message, unchanged, is not sent a second time.
-        # Without it (older state, or more than SENT_KEPT of them) it is.
-        done = state.get(SENT + DB)
-        done = done if isinstance(done, dict) else {}
-        rows = [(updated, entry) for updated, entry in read(since)
-                if not (updated == since and done.get(entry["message_id"]) == fingerprint(entry))]
-        for i in range(0, len(rows), BATCH):
-            chunk = rows[i:i + BATCH]
-            try:
-                post({"messages": [e for _, e in chunk]})
-            except Exception as error:
-                back_off(state, error)
-                save(path, stored)
-                raise
-            state.pop(RETRY, None)
-            if chunk[-1][0] != since:
-                since, done = chunk[-1][0], {}
-            done.update((e["message_id"], fingerprint(e)) for u, e in chunk if u == since)
-            state[DB] = since
-            state[SENT + DB] = done if len(done) <= SENT_KEPT else {}
-            save(path, stored)
+        send(stored, state, path, DB)
+        send(stored, state, path, V2 + DB, v2=True)
     finally:
         unlock(held)
 

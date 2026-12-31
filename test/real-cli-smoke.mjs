@@ -4,11 +4,13 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { startServer, newDevice, req, processesGone, tempHome } from "./helpers.js";
+import Database from "better-sqlite3";
+import { startServer, newDevice, req, processesGone, targetOffsets, tempHome } from "./helpers.js";
 import { asksFolderTrust, runtimeEnv, trustedProjects } from "./cli-env.mjs";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -49,7 +51,7 @@ function run(bin, args, env, { cwd, input = "", timeout = 30000 } = {}) {
   });
 }
 
-// With a plugin in ~/.config/opencode/plugins, OpenCode installs
+// With a plugin in ~/.config/opencode/plugins, OpenCode 1 installs
 // @opencode-ai/plugin there before it loads any plugin, through its own
 // embedded npm. Since December 2026 that download stalls for about two
 // minutes (CI runners and locally), longer than the chat's timeout, so the
@@ -180,7 +182,9 @@ function sse(response, events) {
   response.end();
 }
 
-async function modelServer(tool) {
+/** The tool's fake model API. `beforeAnswer` runs before the first answer. */
+async function modelServer(tool, beforeAnswer = async () => {}) {
+  let ready;
   const calls = [];
   const srv = await localServer(async (request, response) => {
     let raw = "";
@@ -193,9 +197,9 @@ async function modelServer(tool) {
       return response.writeHead(404).end();
     }
     const body = JSON.parse(raw);
-    if (tool === "opencode") assert.ok(["gpt-test", "gpt-5.4-nano"].includes(body.model));
-    else assert.equal(body.model, tool === "claude-code" ? "claude-sonnet-4-5" : "gpt-test");
+    assert.equal(body.model, tool === "claude-code" ? "claude-sonnet-4-5" : "gpt-test");
     calls.push(body);
+    await (ready ??= beforeAnswer());
     if (tool === "claude-code") {
       const message = { id: "msg_local_smoke", type: "message", role: "assistant", content: [],
         model: "claude-sonnet-4-5", stop_reason: null, stop_sequence: null,
@@ -269,7 +273,63 @@ async function removeHome(home) {
   }
 }
 
-async function smoke(tool, cli) {
+/**
+ * An OpenCode 2 server that outlives the chat, like the background service
+ * `opencode run` normally uses, but ended by the test. Not `run --standalone`:
+ * it stops its server with the chat, on Windows at once, before the plugin
+ * can start the collector (the next start sends that message).
+ */
+async function openCode2Server(cli, env, cwd) {
+  const password = randomBytes(16).toString("hex");
+  const child = spawn(cli, ["serve", "--stdio", "--port", "0"],
+    { cwd, env: { ...env, OPENCODE_PASSWORD: password }, stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  let output = "";
+  let errors = "";
+  let ended = false;
+  child.stdout.on("data", (part) => { output += part; });
+  child.stderr.on("data", (part) => { errors += part; });
+  child.stdin.on("error", () => {});
+  child.on("error", (error) => { errors += error; ended = true; });
+  child.on("close", () => { ended = true; });
+  const stop = async () => {
+    child.stdin.end(); // the server ends with this pipe (--stdio)
+    if (!await waitFor(() => ended, 10000)) child.kill("SIGKILL");
+    await waitFor(() => ended, 5000);
+  };
+  await waitFor(() => ended || output.includes("\n"));
+  try {
+    return { url: JSON.parse(output.split("\n")[0]).url, password, stop };
+  } catch {
+    await stop();
+    throw new Error(`OpenCode 2 server did not start: ${output}${errors}`);
+  }
+}
+
+/**
+ * OpenCode 2, once it chatted: its own version and tables, so this never
+ * passes on version 1's, and the plugin was not refused.
+ */
+async function checkOpenCode2(cli, env, home, target, key) {
+  assert.match((await run(cli, ["--version"], env)).output, /\bv?2\.\d+\.\d+/, "the CLI under test is OpenCode 2");
+  const data = path.join(home, ".local", "share", "opencode");
+  const db = new Database(path.join(data, "opencode.db"), { readonly: true });
+  try {
+    const answers = db.prepare("SELECT json_extract(data, '$.tokens.input') AS i, json_extract(data, '$.tokens.output') AS o " +
+      "FROM session_message WHERE type = 'assistant'").all();
+    assert.deepEqual(answers, [{ i: 12, o: 7 }], "OpenCode 2 stored the answer in session_message");
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'message'").get()) {
+      assert.equal(db.prepare("SELECT COUNT(*) AS n FROM message").get().n, 0, "nothing in version 1's table");
+    }
+  } finally {
+    db.close();
+  }
+  const offsets = targetOffsets(path.join(home, ".cache", "ai-activity", "opencode.json"), target, key);
+  assert.ok(Object.keys(offsets ?? {}).some((k) => k.startsWith("v2 ")), "the collector read OpenCode 2's table");
+  const log = fs.readFileSync(path.join(data, "log", "opencode.log"), "utf8");
+  assert.ok(!log.includes("failed to load plugin"), log.split("\n").filter((l) => l.includes("failed to load plugin")).join("\n"));
+}
+
+async function smoke(tool, cli, { v2 = false } = {}) {
   const home = tempHome(`ai-activity-real-${tool}-`);
   const work = path.join(home, "work");
   fs.mkdirSync(work);
@@ -284,8 +344,16 @@ async function smoke(tool, cli) {
   }));
   const app = await startServer();
   const key = (await newDevice(app.base, `real-${tool}`)).key;
-  const model = await modelServer(tool);
   const ingest = await ingestProxy(app.base, tool, key);
+  // OpenCode 2: the plugin also runs the collector at start. The model answers
+  // only once that run ended, with nothing to send: the upload can then only
+  // come from the run the plugin starts at the end of the turn.
+  const model = await modelServer(tool, v2 ? async () => {
+    assert.ok(await waitFor(() => fs.existsSync(path.join(home, ".cache", "ai-activity", "opencode.lock"))),
+      "the plugin ran the collector when OpenCode started");
+    assert.ok(await processesGone(home), "the start's collector run ended");
+    assert.equal(ingest.uploads.length, 0, "nothing to send before the first answer");
+  } : undefined);
   const env = { ...runtimeEnv(), HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, ".codex"),
     ...(process.platform === "win32" ? { APPDATA: path.join(home, "AppData", "Roaming"),
       LOCALAPPDATA: path.join(home, "AppData", "Local") } : {}),
@@ -296,6 +364,7 @@ async function smoke(tool, cli) {
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", DISABLE_TELEMETRY: "1",
     MOCK_API_KEY: "local-test-key", OPENCODE_DISABLE_AUTOUPDATE: "1" };
   let failure;
+  let server;
   try {
     const install = process.platform === "win32"
       ? await run("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
@@ -314,13 +383,16 @@ env_key = "MOCK_API_KEY"
 `);
     }
     if (tool === "opencode") {
-      await preinstallOpenCodePluginApi(cli, env, path.join(home, ".config", "opencode"));
+      if (!v2) await preinstallOpenCodePluginApi(cli, env, path.join(home, ".config", "opencode"));
       fs.writeFileSync(path.join(home, ".config", "opencode", "opencode.json"), JSON.stringify({
         provider: { openai: { options: { baseURL: `${model.base}/v1`, apiKey: "local-test-key" },
           models: { "gpt-test": { name: "Local test", limit: { context: 200000, output: 4096 } } } } },
         model: "openai/gpt-test",
+        // Names the session. By default each version picks a model of its own for it.
+        small_model: "openai/gpt-test",
       }));
     }
+    if (v2) server = await openCode2Server(cli, env, work);
     const before = Date.now();
     const summary = async () => (await req(app.base, "GET", `/api/u/admin/summary?tool=${tool}`)).json.total;
     const result = tool === "claude-code"
@@ -329,8 +401,10 @@ env_key = "MOCK_API_KEY"
       : await run(cli, tool === "codex"
         ? ["exec", "--skip-git-repo-check", "--dangerously-bypass-hook-trust",
           "-m", "gpt-test", "Say hello."]
-        : ["--log-level", "DEBUG", "run", "--model", "openai/gpt-test", "--format", "json", "Say hello."],
-      env, { cwd: work, timeout: tool === "opencode" && process.platform === "win32" ? 90000 : 30000 });
+        : v2
+          ? ["run", "--server", server.url, "--model", "openai/gpt-test", "--format", "json", "Say hello."]
+          : ["--log-level", "DEBUG", "run", "--model", "openai/gpt-test", "--format", "json", "Say hello."],
+      server ? { ...env, OPENCODE_PASSWORD: server.password } : env, { cwd: work, timeout: tool !== "opencode" ? 30000 : process.platform === "win32" ? 90000 : v2 ? 60000 : 30000 });
     if (tool === "codex") assert.equal(result.code, 0,
       `codex exec: exit ${result.code}, ${model.calls.length} model calls, ${ingest.uploads.length} uploads: ${result.output.slice(-2000)}`);
     const logDir = path.join(home, ".local", "share", "opencode", "log");
@@ -345,11 +419,13 @@ env_key = "MOCK_API_KEY"
     assert.equal((await summary()).tokens, 19, `real ${tool}: stored tokens differ from the stub's 12 in + 7 out`);
     assert.ok(ingest.uploads.some((body) => body.messages?.some((message) => message.usage.input_tokens === 12 &&
       message.usage.output_tokens === 7)), `real ${tool}: no upload carried the stub's usage (12 in, 7 out)`);
-    console.log(`${tool}: real CLI, hook, collector and ingestion passed in ${Date.now() - before} ms`);
+    if (v2) await checkOpenCode2(cli, env, home, ingest.base, key);
+    console.log(`${tool}${v2 ? " 2" : ""}: real CLI, hook, collector and ingestion passed in ${Date.now() - before} ms`);
   } catch (error) {
     failure = error;
     throw error;
   } finally {
+    await server?.stop();
     await processesGone(home);
     await ingest.close();
     await model.close();
@@ -371,6 +447,9 @@ test("real Claude Code CLI calls the installed hook after a local chat", () =>
 test("real Codex CLI calls the installed hook after a local chat", () =>
   smoke("codex", process.env.CODEX_CLI || (cliRoot
     ? path.join(cliRoot, "@openai", "codex", "bin", "codex.js") : "codex")));
-test("real OpenCode CLI loads the installed plugin after a local chat", () =>
+test("real OpenCode v1 CLI loads the installed plugin after a local chat", () =>
   smoke("opencode", process.env.OPENCODE_CLI || (cliRoot
     ? path.join(cliRoot, "opencode-ai", "bin", "opencode.exe") : "opencode")));
+test("real OpenCode v2 CLI loads the installed plugin after a local chat", () =>
+  smoke("opencode", process.env.OPENCODE2_CLI || (cliRoot
+    ? path.join(cliRoot, "@opencode", "cli", "bin", "opencode.exe") : "opencode2"), { v2: true }));
