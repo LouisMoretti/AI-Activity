@@ -40,6 +40,24 @@
     first becomes admin, no setup code), anyone else lands on
     `/?auth_error=not_allowed`; a push keeps its data; closing the PR
     removes it.
+13. OpenCode 1 and OpenCode 2 show as one tool: same card, totals and
+    sessions, and a session migrated to version 2 counts once.
+
+Both OpenCode versions are tested with their real CLI in the Collector CLI
+smoke ([CI](ci-and-tests.md)), each with its own pin
+(`test/cli-versions.json`: `opencode-ai` and `@opencode/cli`), step and
+result, because they load the plugin and store messages differently. For
+OpenCode 2 the fake model answers only once the collector run of the plugin's
+start ended: the upload must then come from the run at the end of the turn.
+The test also checks the CLI's version, its `session_message` row, the
+collector's offset for that table and that the log shows no refused plugin.
+By hand, with an installed CLI (temporary home, no account):
+
+```bash
+npm run build
+OPENCODE_CLI=/path/to/opencode node --test --test-name-pattern=OpenCode.v1 test/real-cli-smoke.mjs
+OPENCODE2_CLI=/path/to/opencode node --test --test-name-pattern=OpenCode.v2 test/real-cli-smoke.mjs
+```
 
 ```bash
 # manual test example

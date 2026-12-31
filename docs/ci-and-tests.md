@@ -12,7 +12,7 @@ alias on the preview network), and
 runs every collector test on Windows (`collectors (windows)`, through the
 README's Windows commands) and macOS (`collectors (macos)`, through
 `/install.sh` and the native hooks). The path-filtered Collector CLI smoke
-workflow also runs the real Claude Code, Codex, OpenCode and Antigravity CLIs
+workflow also runs the real Claude Code, Codex, OpenCode (1 and 2) and Antigravity CLIs
 on macOS, Linux and Windows against local model stubs: pinned npm CLIs on
 pushes and pull requests (a manual run picks pinned or latest), the latest
 releases every Monday (`schedule`, issue #248). Its `CLI versions` job

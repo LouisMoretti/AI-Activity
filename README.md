@@ -1086,7 +1086,8 @@ The **Collector CLI smoke** workflow runs on relevant collector changes, on
 pull requests and pushes to `main`, every Monday against the latest CLI
 releases, and can be started manually from Actions (pinned or latest
 versions). Its Linux x64, Linux ARM64, Windows x64 and macOS jobs install the
-Claude Code, Codex and OpenCode CLIs, point each at a local fake model API, complete one
+Claude Code, Codex, OpenCode 1 (npm `opencode-ai`) and OpenCode 2 (npm
+`@opencode/cli`) CLIs, point each at a local fake model API, complete one
 chat, and check that the installed integration reaches the real app. Windows
 uses a temporary ConPTY for Claude Code's interactive status line; macOS uses
 a pseudo-terminal through `node-pty` for the same check and exercises Codex without
